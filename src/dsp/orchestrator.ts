@@ -6,7 +6,7 @@ import { runMixingEngine } from './mixingEngine';
 import { evaluateStageGate, runIndependentQualityAudit } from './qualityControlEngine';
 import { compareWithReference } from './referenceEngine';
 import { runRepairEngine } from './repairEngine';
-import { computeStereoBufferSha256 } from './sha256';
+import { computeBlobSha256, computeStereoBufferSha256 } from './sha256';
 import type {
   AnalysisReport,
   EngineSettings,
@@ -63,7 +63,11 @@ export interface OrchestratorInput {
   fileName: string;
   sourceFormat: string;
   sourceBuffer: StereoBuffer;
+  /** Expected full PCM SHA-256 of `sourceBuffer` (PCM domain only — never raw MP3/container hash). */
   expectedSourceSha256?: string;
+  /** Original read-only uploaded File/Blob when user loaded a real file from disk. */
+  sourceFile?: Blob | null;
+  /** Expected full raw-file SHA-256 of `sourceFile` (container file domain only). */
   sourceFileSha256?: string;
   settings: EngineSettings;
   disabledRepairModules?: Set<string>;
@@ -127,21 +131,30 @@ export async function runOneClickPipeline(input: OrchestratorInput): Promise<Orc
     emit();
   };
 
-  // Step 1: Full-buffer SHA-256 verification on untouched source BEFORE cloning
+  // Step 1: Full-data SHA-256 verification on untouched source BEFORE cloning
+  // Raw container File/Blob hash and decoded Float32 PCM hash are tracked in separate domains (never cross-compared).
   let t0 = performance.now();
   mark(0, 'running', `[${runId}] Orijinal verinin tamamı üzerinden akışlı SHA-256 hesaplanıyor...`);
-  const sourceSha256Before = await computeBufferSha256(input.sourceBuffer);
+  const [sourceSha256Before, sourceFileSha256Before] = await Promise.all([
+    computeBufferSha256(input.sourceBuffer),
+    input.sourceFile ? computeBlobSha256(input.sourceFile) : Promise.resolve(undefined),
+  ]);
   const workingSource = cloneBuffer(input.sourceBuffer);
-  const sha256 = sourceSha256Before;
-  const expectedMatchBefore =
+  const sha256 = sourceFileSha256Before ?? sourceSha256Before;
+  const pcmExpectedMatchBefore =
     !input.expectedSourceSha256 ||
     input.expectedSourceSha256.toLowerCase() === sourceSha256Before.toLowerCase();
+  const fileExpectedMatchBefore =
+    !sourceFileSha256Before ||
+    !input.sourceFileSha256 ||
+    input.sourceFileSha256.toLowerCase() === sourceFileSha256Before.toLowerCase();
+  const expectedMatchBefore = pcmExpectedMatchBefore && fileExpectedMatchBefore;
   mark(
     0,
     expectedMatchBefore ? 'done' : 'error',
     expectedMatchBefore
-      ? `Run ${runId} · Tam SHA-256: ${sha256.slice(0, 16)}… (${input.sourceBuffer.left.length.toLocaleString('tr-TR')} örnek doğrulandı)`
-      : `SHA-256 UYUŞMAZLIĞI: Beklenen ${input.expectedSourceSha256?.slice(0, 12)}… != Ölçülen ${sha256.slice(0, 12)}…`,
+      ? `Run ${runId} · Tam SHA-256: ${sha256.slice(0, 16)}… (${input.sourceBuffer.left.length.toLocaleString('tr-TR')} PCM örnek${sourceFileSha256Before ? ' + ham dosya' : ''} doğrulandı)`
+      : `SHA-256 UYUŞMAZLIĞI: ${!pcmExpectedMatchBefore ? `PCM Beklenen ${input.expectedSourceSha256?.slice(0, 12)}… != Ölçülen ${sourceSha256Before.slice(0, 12)}…` : `Dosya Beklenen ${input.sourceFileSha256?.slice(0, 12)}… != Ölçülen ${sourceFileSha256Before?.slice(0, 12)}…`}`,
     Math.round(performance.now() - t0)
   );
   await yieldFrame();
@@ -419,23 +432,40 @@ export async function runOneClickPipeline(input: OrchestratorInput): Promise<Orc
     `Orijinal ses bütünlüğü (tam SHA-256) ve 24-bit / ${input.settings.exportSampleRate / 1000} kHz final WAV doğrulanıyor...`
   );
 
-  // Re-hash 100% of original sourceBuffer AFTER full pipeline execution to prove zero mutation
-  const sourceSha256After = await computeBufferSha256(input.sourceBuffer);
-  const sourceIntegrityVerified =
+  // Re-hash 100% of original sourceBuffer (PCM) AND original sourceFile (if present) AFTER full pipeline execution
+  const [sourceSha256After, sourceFileSha256After] = await Promise.all([
+    computeBufferSha256(input.sourceBuffer),
+    input.sourceFile ? computeBlobSha256(input.sourceFile) : Promise.resolve(undefined),
+  ]);
+
+  const pcmIntegrityVerified =
     sourceSha256After === sourceSha256Before &&
     (!input.expectedSourceSha256 ||
       sourceSha256After.toLowerCase() === input.expectedSourceSha256.toLowerCase());
 
+  const rawFileIntegrityVerified =
+    !sourceFileSha256Before ||
+    (sourceFileSha256After === sourceFileSha256Before &&
+      (!input.sourceFileSha256 ||
+        sourceFileSha256After?.toLowerCase() === input.sourceFileSha256.toLowerCase()));
+
+  const sourceIntegrityVerified = pcmIntegrityVerified && rawFileIntegrityVerified;
+
+  const displayBeforeSha = sourceFileSha256Before ?? sourceSha256Before;
+  const displayAfterSha = sourceFileSha256After ?? sourceSha256After;
+
   const integrityCheckItem = {
     id: 'qc-source-integrity',
     metric: 'Orijinal Dosya Tam SHA-256 Bütünlüğü',
-    beforeValue: `${sourceSha256Before.slice(0, 16)}…`,
-    afterValue: `${sourceSha256After.slice(0, 16)}…`,
+    beforeValue: `${displayBeforeSha.slice(0, 16)}…`,
+    afterValue: `${displayAfterSha.slice(0, 16)}…`,
     threshold: 'Birebir Eşit (0 Değişiklik)',
     verdict: sourceIntegrityVerified ? ('passed' as const) : ('failed' as const),
     note: sourceIntegrityVerified
-      ? 'İşlem öncesi ve sonrası tüm PCM örneklerinin SHA-256 özeti birebir eşleşti; orijinal veri değiştirilmedi.'
-      : 'KRİTİK: Orijinal kaynak verinin SHA-256 özeti işlem öncesi veya beklenen değerle uyuşmuyor — dışa aktarım engellendi.',
+      ? sourceFileSha256Before
+        ? 'İşlem öncesi ve sonrası ham orijinal dosya + çözümlenmiş PCM tam SHA-256 özetleri birebir eşleşti; orijinal dosya değiştirilmedi.'
+        : 'İşlem öncesi ve sonrası tüm PCM örneklerinin tam SHA-256 özeti birebir eşleşti; orijinal veri değiştirilmedi.'
+      : 'KRİTİK: Orijinal kaynak verinin tam SHA-256 özeti işlem öncesi veya beklenen değerle uyuşmuyor — dışa aktarım engellendi.',
   };
 
   qcReport = {
@@ -452,9 +482,10 @@ export async function runOneClickPipeline(input: OrchestratorInput): Promise<Orc
   };
 
   if (!sourceIntegrityVerified) {
-    const hashErr = new Error(
-      `Dışa aktarım engellendi — Orijinal ses SHA-256 uyuşmazlığı (Önce: ${sourceSha256Before.slice(0, 16)}…, Sonra: ${sourceSha256After.slice(0, 16)}…${input.expectedSourceSha256 ? `, Beklenen: ${input.expectedSourceSha256.slice(0, 16)}…` : ''})`
-    );
+    const mismatchDetail = !rawFileIntegrityVerified
+      ? `Ham Dosya SHA-256 (Önce: ${sourceFileSha256Before?.slice(0, 16)}…, Sonra: ${sourceFileSha256After?.slice(0, 16)}…${input.sourceFileSha256 ? `, Beklenen: ${input.sourceFileSha256.slice(0, 16)}…` : ''})`
+      : `PCM SHA-256 (Önce: ${sourceSha256Before.slice(0, 16)}…, Sonra: ${sourceSha256After.slice(0, 16)}…${input.expectedSourceSha256 ? `, Beklenen: ${input.expectedSourceSha256.slice(0, 16)}…` : ''})`;
+    const hashErr = new Error(`Dışa aktarım engellendi — Orijinal ses ${mismatchDetail} uyuşmazlığı`);
     mark(
       10,
       'error',
@@ -539,7 +570,9 @@ export async function runOneClickPipeline(input: OrchestratorInput): Promise<Orc
     sourceSha256Before,
     sourceSha256After,
     sourceIntegrityVerified,
-    sourceFileSha256: input.sourceFileSha256,
+    sourceFileSha256: sourceFileSha256Before ?? input.sourceFileSha256,
+    sourceFileSha256Before,
+    sourceFileSha256After,
     sampleRate: currentBuf.sampleRate,
     durationSec: currentBuf.duration,
     createdAt: new Date().toISOString(),

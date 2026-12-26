@@ -290,3 +290,56 @@ test('Integrity 7: Windows 11 desktop source ZIP has valid Python syntax, unifie
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('Integrity 8: Raw container file (MP3/WAV) SHA-256 and decoded PCM SHA-256 are verified in separate domains (never cross-compared)', async () => {
+  const decodedPcm = synthesizeDemoTrack('first-light-benchmark', 3.0, 44100);
+  // Simulate an original MP3 container file whose raw bytes differ completely from decoded Float32 PCM
+  const rawMp3Bytes = crypto.randomBytes(128_000);
+  const rawMp3Blob = new Blob([rawMp3Bytes], { type: 'audio/mpeg' });
+
+  const expectedRawFileSha = crypto.createHash('sha256').update(rawMp3Bytes).digest('hex');
+  const expectedPcmSha = await computeBufferSha256(decodedPcm);
+  assert.notEqual(expectedRawFileSha, expectedPcmSha, 'Raw MP3 bytes hash and decoded PCM hash must differ');
+
+  const result = await runOneClickPipeline({
+    fileName: 'FIRST_LIGHT_real_container.mp3',
+    sourceFormat: 'mp3',
+    sourceBuffer: decodedPcm,
+    expectedSourceSha256: expectedPcmSha,
+    sourceFile: rawMp3Blob,
+    sourceFileSha256: expectedRawFileSha,
+    settings: DEFAULT_SETTINGS,
+  });
+
+  assert.equal(result.session.sourceIntegrityVerified, true);
+  assert.equal(result.session.sourceSha256Before, expectedPcmSha);
+  assert.equal(result.session.sourceSha256After, expectedPcmSha);
+  assert.equal(result.session.sourceFileSha256Before, expectedRawFileSha);
+  assert.equal(result.session.sourceFileSha256After, expectedRawFileSha);
+  assert.equal(result.session.sha256, expectedRawFileSha, 'Session canonical hash displays original file SHA-256 when file is present');
+  assert.equal(result.session.qcReport.approved, true);
+  assert.ok(result.finalWavBytes && result.finalWavBytes.length > 44);
+  assert.equal(result.steps[10].status, 'done');
+});
+
+test('Integrity 9: Raw original file SHA-256 mismatch strictly blocks export even when PCM buffer is intact', async () => {
+  const decodedPcm = synthesizeDemoTrack('first-light-benchmark', 2.5, 44100);
+  const rawMp3Bytes = crypto.randomBytes(64_000);
+  const rawMp3Blob = new Blob([rawMp3Bytes], { type: 'audio/mpeg' });
+  const expectedPcmSha = await computeBufferSha256(decodedPcm);
+
+  const result = await runOneClickPipeline({
+    fileName: 'FIRST_LIGHT_tampered_file.mp3',
+    sourceFormat: 'mp3',
+    sourceBuffer: decodedPcm,
+    expectedSourceSha256: expectedPcmSha,
+    sourceFile: rawMp3Blob,
+    sourceFileSha256: 'f'.repeat(64), // Tampered / mismatched raw file hash
+    settings: DEFAULT_SETTINGS,
+  });
+
+  assert.equal(result.session.sourceIntegrityVerified, false);
+  assert.equal(result.session.qcReport.approved, false);
+  assert.equal(result.finalWavBytes, null, 'Export MUST be blocked if raw original file SHA-256 mismatches');
+  assert.equal(result.steps[10].status, 'error');
+});

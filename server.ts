@@ -2,6 +2,7 @@ import express from 'express';
 import { createServer as createViteServer } from 'vite';
 import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
@@ -27,10 +28,15 @@ function streamFileSha256(filePath: string): Promise<{ sha256: string; byteLengt
 
 async function startServer() {
   const app = express();
+  app.set('trust proxy', 1);
+  const httpServer = http.createServer(app);
+
+  // Isolated backend API router (decoupled from Vite frontend middleware)
+  const apiRouter = express.Router();
 
   // Accept raw WAV binary up to 120MB for local FFmpeg transcoding to MP3 320kbps or FLAC 24-bit
-  app.post(
-    '/api/transcode',
+  apiRouter.post(
+    '/transcode',
     express.raw({ type: ['audio/wav', 'application/octet-stream'], limit: '120mb' }),
     async (req, res) => {
       const format = String(req.query.format || 'mp3').toLowerCase();
@@ -92,8 +98,8 @@ async function startServer() {
   );
 
   // Write final 24-bit WAV to disk, fsync + close handle, re-read from disk, validate header & SHA-256
-  app.post(
-    '/api/export-verify-wav',
+  apiRouter.post(
+    '/export-verify-wav',
     express.raw({ type: ['audio/wav', 'application/octet-stream'], limit: '260mb' }),
     async (req, res) => {
       const rawBuffer = req.body;
@@ -166,25 +172,57 @@ async function startServer() {
     }
   );
 
-  app.get('/api/health', (_req, res) => {
+  apiRouter.get('/health', (_req, res) => {
     res.json({ ok: true, engine: 'quantune-dsp-local', ffmpeg: FFMPEG_AVAILABLE });
   });
 
+  app.use('/api', apiRouter);
+
   if (!isProd) {
+    const hmrDisabled = process.env.DISABLE_HMR === 'true';
+    const wsOptions = {
+      server: httpServer,
+      path: '/__vite_hmr',
+      ...(process.env.VITE_HMR_HOST ? { host: process.env.VITE_HMR_HOST } : {}),
+      ...(process.env.VITE_HMR_PROTOCOL ? { protocol: process.env.VITE_HMR_PROTOCOL } : {}),
+      ...(process.env.VITE_HMR_CLIENT_PORT
+        ? { clientPort: Number(process.env.VITE_HMR_CLIENT_PORT) }
+        : {}),
+    };
+
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        port: PORT,
+        allowedHosts: true,
+        ws: wsOptions,
+        hmr: hmrDisabled ? false : wsOptions,
+        watch: hmrDisabled ? null : {},
+      },
       appType: 'spa',
     });
-    app.use(vite.middlewares);
+
+    // Keep /api completely isolated from Vite SPA/asset middlewares
+    app.use((req, res, next) => {
+      if (req.path.startsWith('/api')) {
+        next();
+        return;
+      }
+      vite.middlewares(req, res, next);
+    });
   } else {
     const distDir = path.resolve(process.cwd(), 'dist');
     app.use(express.static(distDir));
-    app.get('*', (_req, res) => {
+    app.get('*', (req, res, next) => {
+      if (req.path.startsWith('/api')) {
+        next();
+        return;
+      }
       res.sendFile(path.join(distDir, 'index.html'));
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`QUANTUNE AI Audio Engineer server running on http://0.0.0.0:${PORT}`);
   });
 }

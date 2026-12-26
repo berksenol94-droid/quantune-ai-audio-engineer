@@ -326,6 +326,8 @@ export interface ProjectSession {
   sourceSha256After: string;
   sourceIntegrityVerified: boolean;
   sourceFileSha256?: string;
+  sourceFileSha256Before?: string;
+  sourceFileSha256After?: string;
   sampleRate: number;
   durationSec: number;
   createdAt: string;

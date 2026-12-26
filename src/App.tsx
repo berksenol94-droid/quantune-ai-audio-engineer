@@ -130,8 +130,10 @@ export default function App() {
   const [sourceFormat, setSourceFormat] = useState<string>('wav');
   const [sourceOrigin, setSourceOrigin] = useState<'user' | 'synthetic'>('synthetic');
   const [sourceBuffer, setSourceBuffer] = useState<StereoBuffer | null>(null);
+  const [sourceFile, setSourceFile] = useState<File | null>(null);
   const [sourceSha256, setSourceSha256] = useState<string | null>(null);
   const [sourceFileSha256, setSourceFileSha256] = useState<string | null>(null);
+  const [isLoadingSource, setIsLoadingSource] = useState(false);
   const [previewAnalysis, setPreviewAnalysis] = useState<AnalysisReport | null>(null);
 
   const [processedBuffer, setProcessedBuffer] = useState<StereoBuffer | null>(null);
@@ -141,6 +143,7 @@ export default function App() {
   const [isProcessing, setIsProcessing] = useState(false);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const activeRunIdRef = useRef<string | null>(null);
+  const loadSeqRef = useRef<number>(0);
 
   const [disabledRepairModules, setDisabledRepairModules] = useState<Set<string>>(() => new Set());
   const [stems, setStems] = useState<StemTrack[]>([]);
@@ -213,34 +216,47 @@ export default function App() {
       name: string,
       format: string,
       origin: 'user' | 'synthetic',
+      rawFile: File | null = null,
       rawFileSha256: string | null = null
     ) => {
+      const seq = ++loadSeqRef.current;
+      setIsLoadingSource(true);
       setErrorBanner(null);
       setExportMessage(null);
       playerRef.current?.stop();
       setIsPlaying(false);
       setCurrentTime(0);
 
+      // Immediately invalidate prior track's hashes and run outputs so stale SHA-256 can NEVER leak across tracks
       activeRunIdRef.current = null;
-      setFileName(name);
-      setSourceFormat(format);
-      setSourceOrigin(origin);
-      setSourceBuffer(buf);
-      setSourceFileSha256(rawFileSha256);
+      setSourceSha256(null);
+      setSourceFileSha256(null);
+      setSourceFile(null);
       setProcessedBuffer(null);
       setPreparedWavBytes(null);
       setSession(null);
       setPipelineSteps(createInitialPipelineSteps());
       setAbMode('original');
 
-      // Always run real multi-feature automatic genre detection (never bypass with preset hint)
-      const [sha, preAnalysis] = await Promise.all([
+      // Compute full PCM SHA-256 and pre-scan BEFORE committing sourceBuffer so buffer + hash update atomically
+      const [pcmSha, preAnalysis] = await Promise.all([
         computeBufferSha256(buf),
         Promise.resolve(analyzeAudioBuffer(buf, { fastMode: true })),
       ]);
-      setSourceSha256(sha);
+
+      // Drop stale async completion if user loaded another file while hashing was in flight
+      if (loadSeqRef.current !== seq) return;
+
+      setFileName(name);
+      setSourceFormat(format);
+      setSourceOrigin(origin);
+      setSourceBuffer(buf);
+      setSourceFile(rawFile);
+      setSourceSha256(pcmSha);
+      setSourceFileSha256(rawFileSha256);
       setPreviewAnalysis(preAnalysis);
       playerRef.current?.loadBuffers(buf, null, 0);
+      setIsLoadingSource(false);
     },
     []
   );
@@ -254,6 +270,7 @@ export default function App() {
 
   const handleFileUpload = async (file: File) => {
     try {
+      setIsLoadingSource(true);
       setErrorBanner(null);
       const ext = file.name.split('.').pop()?.toLowerCase() || 'wav';
       // Stream-hash 100% of raw uploaded file bytes (4 MB slices) alongside audio decoding
@@ -262,8 +279,9 @@ export default function App() {
       if (referenceAudio?.origin === 'synthetic') {
         setSettings((s) => (s.referenceMatchEnabled ? { ...s, referenceMatchEnabled: false } : s));
       }
-      await loadSourceAudio(buf, file.name, ext, 'user', rawSha);
+      await loadSourceAudio(buf, file.name, ext, 'user', file, rawSha);
     } catch (err) {
+      setIsLoadingSource(false);
       setErrorBanner(
         err instanceof Error
           ? `Ses dosyası çözümlenemedi: ${err.message}`
@@ -279,7 +297,7 @@ export default function App() {
   };
 
   const handleRunPipeline = async () => {
-    if (!sourceBuffer || !fileName || isProcessing) return;
+    if (!sourceBuffer || !fileName || isProcessing || isLoadingSource || !sourceSha256) return;
     const runId = generateRunId();
     activeRunIdRef.current = runId;
 
@@ -302,7 +320,8 @@ export default function App() {
         fileName,
         sourceFormat,
         sourceBuffer,
-        expectedSourceSha256: sourceSha256 ?? undefined,
+        expectedSourceSha256: sourceSha256,
+        sourceFile,
         sourceFileSha256: sourceFileSha256 ?? undefined,
         settings,
         disabledRepairModules,
@@ -323,7 +342,10 @@ export default function App() {
       setPreparedWavBytes(
         result.finalWavBytes ? { runId: result.runId, bytes: result.finalWavBytes } : null
       );
-      setSourceSha256(result.session.sha256);
+      setSourceSha256(result.session.sourceSha256After);
+      if (result.session.sourceFileSha256After) {
+        setSourceFileSha256(result.session.sourceFileSha256After);
+      }
 
       const lufsGainDiff =
         result.session.afterAnalysis.integratedLufs - result.session.beforeAnalysis.integratedLufs;
@@ -646,11 +668,11 @@ export default function App() {
             <button
               type="button"
               onClick={handleRunPipeline}
-              disabled={!sourceBuffer || isProcessing}
+              disabled={!sourceBuffer || isProcessing || isLoadingSource || !sourceSha256}
               className="inline-flex items-center gap-1.5 px-4 py-2 rounded-md bg-[#F59E0B] hover:bg-[#D97706] disabled:bg-[#262D3D] disabled:text-[#64748B] text-[#0B0D11] text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
               <Zap className="w-3.5 h-3.5" />
-              {isProcessing ? 'İşleniyor…' : 'ANALYZE & IMPROVE'}
+              {isLoadingSource ? 'Doğrulanıyor…' : isProcessing ? 'İşleniyor…' : 'ANALYZE & IMPROVE'}
             </button>
           )}
         </header>
@@ -682,7 +704,7 @@ export default function App() {
               previewAnalysis={previewAnalysis}
               session={session}
               pipelineSteps={pipelineSteps}
-              isProcessing={isProcessing}
+              isProcessing={isProcessing || isLoadingSource}
               abMode={abMode}
               loudnessMatched={settings.loudnessMatchedAB}
               isPlaying={isPlaying}
@@ -709,7 +731,7 @@ export default function App() {
               fileName={fileName}
               sourceFormat={sourceFormat}
               sourceOrigin={sourceOrigin}
-              sourceSha256={sourceSha256}
+              sourceSha256={sourceFileSha256 ?? sourceSha256}
               sourceBuffer={sourceBuffer}
               stems={stems}
               onFileUpload={handleFileUpload}
