@@ -1,0 +1,8 @@
+{
+  "name": "Remix QUANTUNE AI Audio Engineer",
+  "description": "Profesyonel otomatik ses analizi, onarim, mixing, mastering, bagimsiz kalite kontrol ve Windows 11 masaustu paketine sahip AI Audio Engineering stüdyosu.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
