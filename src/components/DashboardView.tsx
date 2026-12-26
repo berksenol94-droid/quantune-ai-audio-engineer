@@ -287,7 +287,16 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
               {session.finalMasterVerification && (
                 <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 text-[11px] text-[#8B97AD] font-mono-tabular">
                   <span>
-                    WAV {session.finalMasterVerification.bitDepth}b/{session.finalMasterVerification.sampleRate / 1000}kHz · SHA-256:{' '}
+                    WAV {session.finalMasterVerification.bitDepth}b/{session.finalMasterVerification.sampleRate / 1000}kHz
+                    {session.finalMasterVerification.postExportComparison && (
+                      <>
+                        {' '}· ΔLUFS {session.finalMasterVerification.postExportComparison.lufsDeltaLu >= 0 ? '+' : ''}
+                        {session.finalMasterVerification.postExportComparison.lufsDeltaLu.toFixed(2)}
+                        {' '}· ΔTP {session.finalMasterVerification.postExportComparison.truePeakDeltaDb >= 0 ? '+' : ''}
+                        {session.finalMasterVerification.postExportComparison.truePeakDeltaDb.toFixed(2)}
+                      </>
+                    )}{' '}
+                    · SHA-256:{' '}
                     <span className="text-[#CBD5E1]">{session.finalMasterVerification.wavSha256.slice(0, 12)}…</span>
                   </span>
                   {session.finalMasterVerification.diskVerified && (
@@ -420,7 +429,14 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       <section className="bg-[#131720] border border-[#262D3D] rounded-lg p-6">
         <div className="flex flex-wrap items-center justify-between gap-2 pb-4 border-b border-[#202736]">
           <div>
-            <h2 className="text-sm font-semibold text-[#F8FAFC]">Önce / Sonra Mühendislik Özeti</h2>
+            <h2 className="text-sm font-semibold text-[#F8FAFC]">
+              Önce / Sonra Mühendislik Özeti
+              {session?.finalMeasurementsSource === 'exported-wav' && (
+                <span className="ml-2 text-[11px] font-normal text-[#16A34A]">
+                  · Final ölçümler export edilen 24-bit WAV dosyasından yeniden ölçüldü
+                </span>
+              )}
+            </h2>
             <p className="text-xs text-[#8B97AD] mt-0.5">
               {session
                 ? `${session.beforeAnalysis.genreLabel} (%${session.beforeAnalysis.genreConfidence}) · Profil: ${session.masteringProfile.name} · ${session.beforeAnalysis.bpm} BPM · ${session.beforeAnalysis.musicalKey} · Karakter Koruma %${session.characterPreservationPct}`
@@ -483,9 +499,11 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
           ))}
         </div>
 
-        {/* Direct Export Bar — ONLY presents approved download options when QC passes */}
+        {/* Direct Export Bar — ONLY presents approved download options when post-export WAV QC & SHA-256 pass */}
         {session && processedBuffer && (
-          session.qcReport.approved ? (
+          session.qcReport.approved &&
+          session.sourceIntegrityVerified &&
+          session.finalMasterVerification?.postExportAnalysisVerified ? (
             <div className="mt-6 pt-5 border-t border-[#202736] flex flex-wrap items-center justify-between gap-4">
               <div className="flex items-center gap-2 text-xs text-[#CBD5E1]">
                 <CheckCircle2 className="w-4 h-4 text-[#16A34A] shrink-0" />

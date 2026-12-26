@@ -253,10 +253,12 @@ test('Real on-disk 24-bit PCM WAV file (-14.1 LUFS / DR ~12) preserves loudness,
     // 4. 4x Oversampled True Peak <= -1.20 dBTP
     assert.ok(a.truePeakDbtp <= -1.2, `Expected 4x True Peak <= -1.20 dBTP, got ${a.truePeakDbtp}`);
 
-    // 5. Phase, 250-500 Hz, vocal naturalness, full SHA-256 integrity, and all 10 mandatory QC checks pass
-    assert.equal(qcReport.checks.length, 10);
+    // 5. Phase, 250-500 Hz, vocal naturalness, post-export WAV consistency, full SHA-256 integrity, and all 11 mandatory QC checks pass
+    assert.equal(qcReport.checks.length, 11);
     assert.equal(qcReport.failedChecks.length, 0);
     assert.equal(qcReport.approved, true, `QC failed: ${qcReport.summary}`);
+    assert.equal(result.session.finalMeasurementsSource, 'exported-wav');
+    assert.equal(result.session.postExportComparison?.withinTolerance, true);
     assert.ok(a.phaseCorrelation >= b.phaseCorrelation - 0.01);
     const lowMidRow = qcReport.bandDeltas.find((r) => r.rangeHz === '250–500 Hz');
     const presenceRow = qcReport.bandDeltas.find((r) => r.rangeHz === '6–12 kHz');
@@ -327,8 +329,10 @@ test('One-Click Orchestrator executes non-destructively and passes Independent Q
   assert.equal(source.left[100], originalFirstSample);
   assert.equal(result.steps.length, 12);
   assert.equal(result.session.qcReport.approved, true);
-  assert.equal(result.session.qcReport.checks.length, 10);
+  assert.equal(result.session.qcReport.checks.length, 11);
   assert.equal(result.session.sourceIntegrityVerified, true);
+  assert.equal(result.session.finalMeasurementsSource, 'exported-wav');
+  assert.equal(result.session.postExportComparison?.withinTolerance, true);
   assert.ok(result.session.afterAnalysis.truePeakDbtp <= -1.2);
   assert.ok(result.session.afterAnalysis.clippedSamples <= 2);
 });

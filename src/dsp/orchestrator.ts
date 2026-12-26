@@ -3,7 +3,11 @@ import { prepareFinalMasterBuffer } from './exportEngine';
 import { cloneBuffer } from './fft';
 import { applyTruePeakLimiter, runMasteringEngine } from './masteringEngine';
 import { runMixingEngine } from './mixingEngine';
-import { evaluateStageGate, runIndependentQualityAudit } from './qualityControlEngine';
+import {
+  auditExportedWavBytes,
+  evaluateStageGate,
+  runIndependentQualityAudit,
+} from './qualityControlEngine';
 import { compareWithReference } from './referenceEngine';
 import { runRepairEngine } from './repairEngine';
 import { computeBlobSha256, computeStereoBufferSha256 } from './sha256';
@@ -12,6 +16,7 @@ import type {
   EngineSettings,
   FinalMasterVerification,
   PipelineStep,
+  PostExportComparison,
   ProjectSession,
   ReferenceComparison,
   RollbackEvent,
@@ -342,30 +347,30 @@ export async function runOneClickPipeline(input: OrchestratorInput): Promise<Orc
   }
   await yieldFrame();
 
-  // Step 9: 9-Point Mandatory Independent Quality Control
+  // Step 9: Pre-Export 9-Point Mandatory Independent Quality Control
   t0 = performance.now();
-  mark(8, 'running', '9 zorunlu bağımsız kalite kontrolü ve gerçek PCM doğrulaması yapılıyor...');
+  mark(8, 'running', 'Export öncesi 9 zorunlu bağımsız kalite kontrolü ve gerçek PCM doğrulaması yapılıyor...');
   const manualGenreHint =
     input.settings.genreOverride === 'auto' ? undefined : input.settings.genreOverride;
-  let afterAnalysis = analyzeAudioBuffer(currentBuf, {
+  let preExportAfterAnalysis = analyzeAudioBuffer(currentBuf, {
     fastMode: false,
     genreHint: manualGenreHint,
   });
-  let qcReport = runIndependentQualityAudit(
+  let preExportQcReport = runIndependentQualityAudit(
     beforeAnalysis,
-    afterAnalysis,
+    preExportAfterAnalysis,
     rollbacks,
     masteringResult.profile.targetLufs,
     currentBuf
   );
-  mark(8, 'done', `Karar: ${qcReport.overallStatus}`, Math.round(performance.now() - t0));
+  mark(8, 'done', `Ön QC Kararı: ${preExportQcReport.overallStatus}`, Math.round(performance.now() - t0));
   await yieldFrame();
 
   // Step 10: Rollback Verification, Safe Recovery & Independent QC Re-Audit
   t0 = performance.now();
   mark(9, 'running', 'Seçici geri alma ve güvenlik kayıtları doğrulanıyor...');
-  if (!qcReport.approved && input.settings.strictQcRollback) {
-    const failedSummary = qcReport.failedChecks.map((c) => `${c.metric} (${c.afterValue})`).join('; ');
+  if (!preExportQcReport.approved && input.settings.strictQcRollback) {
+    const failedSummary = preExportQcReport.failedChecks.map((c) => `${c.metric} (${c.afterValue})`).join('; ');
     // Attempt non-destructive transparent recovery directly from untouched workingSource (zero EQ scoop, -1.2 dBTP guard only)
     const recoveredBuf = cloneBuffer(workingSource);
     applyTruePeakLimiter(recoveredBuf, masteringResult.profile.ceilingDbtp);
@@ -378,7 +383,7 @@ export async function runOneClickPipeline(input: OrchestratorInput): Promise<Orc
       moduleId: 'qc-safe-recovery',
       moduleName: 'Independent QC Safe Recovery',
       reason: `QC ihlali (${failedSummary}) sonrası kaynak tonu korunarak şeffaf -1.2 dBTP tavan korumasına geri dönüldü ve QC yeniden çalıştırıldı`,
-      restoredMetric: qcReport.failedChecks[0]?.metric ?? 'Independent QC',
+      restoredMetric: preExportQcReport.failedChecks[0]?.metric ?? 'Independent QC',
       timestamp: new Date().toLocaleTimeString('tr-TR'),
     };
     const reAuditRollbacks = [...rollbacks, recoveryRollback];
@@ -393,19 +398,19 @@ export async function runOneClickPipeline(input: OrchestratorInput): Promise<Orc
     if (reAuditReport.approved) {
       rollbacks.push(recoveryRollback);
       currentBuf = recoveredBuf;
-      afterAnalysis = recoveredAnalysis;
-      qcReport = reAuditReport;
+      preExportAfterAnalysis = recoveredAnalysis;
+      preExportQcReport = reAuditReport;
       mark(
         9,
         'rolled_back',
-        `QC kurtarma uygulandı ve bağımsız QC yeniden çalıştırıldı: ${qcReport.overallStatus}`,
+        `QC kurtarma uygulandı ve bağımsız QC yeniden çalıştırıldı: ${preExportQcReport.overallStatus}`,
         Math.max(2, Math.round(performance.now() - t0))
       );
     } else {
       mark(
         9,
         'done',
-        `Güvenli kurtarma denendi ancak ${qcReport.failedChecks.length} QC kontrolü hâlâ başarısız — dışa aktarım engellendi`,
+        `Güvenli kurtarma denendi ancak ${preExportQcReport.failedChecks.length} QC kontrolü hâlâ başarısız — dışa aktarım engellendi`,
         Math.max(2, Math.round(performance.now() - t0))
       );
     }
@@ -421,15 +426,19 @@ export async function runOneClickPipeline(input: OrchestratorInput): Promise<Orc
   }
   await yieldFrame();
 
-  // Step 11: Post-Processing Source SHA-256 Integrity Check + Real 24-bit WAV Master Verification
+  // Step 11: Post-Processing Source SHA-256 Integrity Check + Real 24-bit WAV Export + Post-Export Independent WAV Analysis & QC
   t0 = performance.now();
   let finalWavBytes: Uint8Array | null = null;
   let finalMasterVerification: FinalMasterVerification | null = null;
+  let afterAnalysis: AnalysisReport = preExportAfterAnalysis;
+  let postExportComparison: PostExportComparison | null = null;
+  let finalMeasurementsSource: 'exported-wav' | 'pre-export-buffer' = 'pre-export-buffer';
+  let finalProcessedBuffer: StereoBuffer = currentBuf;
 
   mark(
     10,
     'running',
-    `Orijinal ses bütünlüğü (tam SHA-256) ve 24-bit / ${input.settings.exportSampleRate / 1000} kHz final WAV doğrulanıyor...`
+    `Kaynak SHA-256 doğrulaması, 24-bit / ${input.settings.exportSampleRate / 1000} kHz WAV kodlama ve export sonrası bağımsız WAV QC çalışıyor...`
   );
 
   // Re-hash 100% of original sourceBuffer (PCM) AND original sourceFile (if present) AFTER full pipeline execution
@@ -468,18 +477,22 @@ export async function runOneClickPipeline(input: OrchestratorInput): Promise<Orc
       : 'KRİTİK: Orijinal kaynak verinin tam SHA-256 özeti işlem öncesi veya beklenen değerle uyuşmuyor — dışa aktarım engellendi.',
   };
 
-  qcReport = {
-    ...qcReport,
-    checks: [...qcReport.checks, integrityCheckItem],
+  const attachIntegrityCheck = (baseReport: typeof preExportQcReport) => ({
+    ...baseReport,
+    checks: [...baseReport.checks, integrityCheckItem],
     failedChecks: sourceIntegrityVerified
-      ? qcReport.failedChecks
-      : [...qcReport.failedChecks, integrityCheckItem],
-    approved: sourceIntegrityVerified ? qcReport.approved : false,
-    overallStatus: sourceIntegrityVerified ? qcReport.overallStatus : 'DİKKAT GEREKTİRİR',
+      ? baseReport.failedChecks
+      : [...baseReport.failedChecks, integrityCheckItem],
+    approved: sourceIntegrityVerified ? baseReport.approved : false,
+    overallStatus: sourceIntegrityVerified
+      ? baseReport.overallStatus
+      : ('DİKKAT GEREKTİRİR' as const),
     summary: sourceIntegrityVerified
-      ? qcReport.summary
-      : `KRİTİK SHA-256 Bütünlük Hatası: Orijinal kaynak özet uyuşmazlığı nedeniyle dışa aktarım engellendi.`,
-  };
+      ? baseReport.summary
+      : 'KRİTİK SHA-256 Bütünlük Hatası: Orijinal kaynak özet uyuşmazlığı nedeniyle dışa aktarım engellendi.',
+  });
+
+  let qcReport = attachIntegrityCheck(preExportQcReport);
 
   if (!sourceIntegrityVerified) {
     const mismatchDetail = !rawFileIntegrityVerified
@@ -522,24 +535,73 @@ export async function runOneClickPipeline(input: OrchestratorInput): Promise<Orc
         input.settings.exportSampleRate,
         runId
       );
-      finalWavBytes = prepared.wavBytes;
-      finalMasterVerification = prepared.verification;
-      mark(
-        10,
-        'done',
-        `Kaynak SHA-256 doğrulandı · 24-bit / ${prepared.verification.sampleRate / 1000} kHz WAV (${(prepared.verification.byteLength / 1024).toFixed(0)} KB) · WAV SHA-256: ${prepared.verification.wavSha256.slice(0, 12)}…${prepared.verification.diskVerified ? ' · Disk Doğrulandı' : ''}`,
-        Math.max(2, Math.round(performance.now() - t0))
-      );
+
+      // Post-export independent analysis & QC directly on the re-opened, decoded 24-bit PCM WAV bytes
+      const postAudit = auditExportedWavBytes({
+        wavBytes: prepared.wavBytes,
+        beforeAnalysis,
+        preExportAfterAnalysis,
+        rollbacks,
+        targetLufs: masteringResult.profile.targetLufs,
+        genreHint: manualGenreHint,
+        expectedSampleFormat: 'PCM_INT_24',
+        expectedSampleRate: input.settings.exportSampleRate,
+      });
+
+      // Displayed final metrics come directly from the exported 24-bit WAV file
+      afterAnalysis = postAudit.exportedAnalysis;
+      postExportComparison = postAudit.postExportComparison;
+      finalMeasurementsSource = 'exported-wav';
+      qcReport = attachIntegrityCheck(postAudit.qcReport);
+
+      finalMasterVerification = {
+        ...prepared.verification,
+        decodedFormat: postAudit.decodedHeader.sampleFormat,
+        postExportAnalysisVerified: qcReport.approved,
+        postExportComparison,
+      };
+
+      if (!qcReport.approved) {
+        // Hard-block WAV download if independent post-export WAV QC fails
+        finalWavBytes = null;
+        const failedDesc = qcReport.failedChecks
+          .map((f) => `${f.metric}: ${f.afterValue} (Eşik: ${f.threshold})`)
+          .join(' | ');
+        const postQcErr = new Error(
+          `Export sonrası bağımsız WAV QC başarısız — WAV indirme engellendi: ${failedDesc}`
+        );
+        mark(
+          10,
+          'error',
+          `Export sonrası WAV QC başarısız (${qcReport.failedChecks.length} ihlal) — indirme engellendi`,
+          Math.max(2, Math.round(performance.now() - t0)),
+          {
+            failedFunction: 'runOneClickPipeline → Step11_PostExportWavQcGate',
+            errorMessage: postQcErr.message,
+            stackTrace: postQcErr.stack || postQcErr.message,
+          }
+        );
+      } else {
+        finalWavBytes = prepared.wavBytes;
+        finalProcessedBuffer = postAudit.decodedBuffer;
+        const cmp = postAudit.postExportComparison;
+        mark(
+          10,
+          'done',
+          `WAV 24-bit/${prepared.verification.sampleRate / 1000}kHz yeniden açılıp doğrulandı (${cmp.exportedLufs.toFixed(1)} LUFS Δ${cmp.lufsDeltaLu >= 0 ? '+' : ''}${cmp.lufsDeltaLu.toFixed(2)} · ${cmp.exportedTruePeakDbtp.toFixed(2)} dBTP Δ${cmp.truePeakDeltaDb >= 0 ? '+' : ''}${cmp.truePeakDeltaDb.toFixed(2)}) · SHA-256: ${prepared.verification.wavSha256.slice(0, 12)}…${prepared.verification.diskVerified ? ' · Disk Doğrulandı' : ''}`,
+          Math.max(2, Math.round(performance.now() - t0))
+        );
+      }
     } catch (err) {
       const info = extractErrorInfo(err, 'prepareFinalMasterBuffer');
       finalWavBytes = null;
       finalMasterVerification = null;
-      // Block export approval if final WAV buffer preparation genuinely failed
+      // Block export approval if final WAV buffer preparation or post-export decode/audit genuinely failed
       qcReport = {
         ...qcReport,
         approved: false,
         overallStatus: 'DİKKAT GEREKTİRİR',
-        summary: `Final Master Tamponu Hazırlama başarısız (${info.failedFunction}): ${info.errorMessage}`,
+        summary: `Final Master Tamponu Hazırlama / Export Sonrası WAV Doğrulaması başarısız (${info.failedFunction}): ${info.errorMessage}`,
       };
       mark(
         10,
@@ -552,12 +614,12 @@ export async function runOneClickPipeline(input: OrchestratorInput): Promise<Orc
   }
   await yieldFrame();
 
-  // Step 12: Summary Report
+  // Step 12: Summary Report (reports final measurements directly from exported WAV when verified)
   const totalProcessingMs = Math.max(10, Math.round(performance.now() - totalStart));
   mark(
     11,
     'done',
-    `Tamamlandı (${(totalProcessingMs / 1000).toFixed(2)} sn) · Run ${runId} · ${beforeAnalysis.integratedLufs.toFixed(1)} -> ${afterAnalysis.integratedLufs.toFixed(1)} LUFS`,
+    `Tamamlandı (${(totalProcessingMs / 1000).toFixed(2)} sn) · Run ${runId} · ${beforeAnalysis.integratedLufs.toFixed(1)} -> ${afterAnalysis.integratedLufs.toFixed(1)} LUFS${finalMeasurementsSource === 'exported-wav' ? ' (Export WAV)' : ''}`,
     2
   );
 
@@ -573,11 +635,14 @@ export async function runOneClickPipeline(input: OrchestratorInput): Promise<Orc
     sourceFileSha256: sourceFileSha256Before ?? input.sourceFileSha256,
     sourceFileSha256Before,
     sourceFileSha256After,
-    sampleRate: currentBuf.sampleRate,
-    durationSec: currentBuf.duration,
+    sampleRate: finalProcessedBuffer.sampleRate,
+    durationSec: finalProcessedBuffer.duration,
     createdAt: new Date().toISOString(),
     beforeAnalysis,
     afterAnalysis,
+    preExportAfterAnalysis,
+    postExportComparison,
+    finalMeasurementsSource,
     repairModules: repairResult.modules,
     mixingModules: mixingResult.modules,
     masteringProfile: masteringResult.profile,
@@ -592,7 +657,7 @@ export async function runOneClickPipeline(input: OrchestratorInput): Promise<Orc
   return {
     runId,
     session,
-    processedBuffer: currentBuf,
+    processedBuffer: finalProcessedBuffer,
     finalWavBytes,
     steps,
   };

@@ -18,6 +18,8 @@ export interface MasteringQualityPolicy {
   readonly maxUnnecessaryWidthGainPct: number;
   readonly maxLimiterGainReductionDb: number;
   readonly maxClippedSamples: number;
+  readonly maxPostExportLufsDeltaLu: number;
+  readonly maxPostExportTruePeakDeltaDb: number;
 }
 
 export const MASTERING_QUALITY_POLICY: MasteringQualityPolicy = {
@@ -33,6 +35,8 @@ export const MASTERING_QUALITY_POLICY: MasteringQualityPolicy = {
   maxUnnecessaryWidthGainPct: 4.5,
   maxLimiterGainReductionDb: 1.0,
   maxClippedSamples: 2,
+  maxPostExportLufsDeltaLu: 0.5,
+  maxPostExportTruePeakDeltaDb: 0.35,
 };
 
 /**

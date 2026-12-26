@@ -9,6 +9,7 @@ import { analyzeAudioBuffer } from './analysisEngine';
 import { verifyWav24BitHeader } from './exportEngine';
 import { computeBufferSha256, runOneClickPipeline } from './orchestrator';
 import type { EngineSettings, StereoBuffer } from './types';
+import { decodeWavBytes } from './wavCodec';
 
 /**
  * Separate Real Audio File End-to-End Test Suite (`npm run test:real`).
@@ -68,79 +69,17 @@ function streamFileSha256Sync(filePath: string): string {
   return hash.digest('hex');
 }
 
-function decodePcmWav(bytes: Uint8Array): StereoBuffer {
-  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  if (String.fromCharCode(bytes[0], bytes[1], bytes[2], bytes[3]) !== 'RIFF') {
-    throw new Error('Not a valid RIFF/WAV file');
-  }
-  const channels = view.getUint16(22, true);
-  const sampleRate = view.getUint32(24, true);
-  const bitsPerSample = view.getUint16(34, true);
-
-  let offset = 12;
-  let dataOffset = -1;
-  let dataSize = 0;
-  while (offset + 8 <= bytes.length) {
-    const id = String.fromCharCode(bytes[offset], bytes[offset + 1], bytes[offset + 2], bytes[offset + 3]);
-    const size = view.getUint32(offset + 4, true);
-    if (id === 'data') {
-      dataOffset = offset + 8;
-      dataSize = Math.min(size, bytes.length - dataOffset);
-      break;
-    }
-    offset += 8 + size + (size % 2);
-  }
-  if (dataOffset < 0) {
-    throw new Error('WAV data chunk not found');
-  }
-
-  const bytesPerSample = bitsPerSample / 8;
-  const numFrames = Math.floor(dataSize / (channels * bytesPerSample));
-  const left = new Float32Array(numFrames);
-  const right = new Float32Array(numFrames);
-
-  let p = dataOffset;
-  for (let i = 0; i < numFrames; i++) {
-    const readSample = () => {
-      if (bitsPerSample === 16) {
-        const v = view.getInt16(p, true) / 32768;
-        p += 2;
-        return v;
-      }
-      if (bitsPerSample === 24) {
-        let s = bytes[p] | (bytes[p + 1] << 8) | (bytes[p + 2] << 16);
-        if (s & 0x800000) s |= ~0xffffff;
-        p += 3;
-        return s / 8388608;
-      }
-      if (bitsPerSample === 32) {
-        const v = view.getFloat32(p, true);
-        p += 4;
-        return v;
-      }
-      throw new Error(`Unsupported WAV bit depth: ${bitsPerSample}`);
-    };
-    const l = readSample();
-    const r = channels >= 2 ? readSample() : l;
-    for (let ch = 2; ch < channels; ch++) readSample();
-    left[i] = l;
-    right[i] = r;
-  }
-
-  return { left, right, sampleRate, duration: numFrames / sampleRate };
-}
-
 function decodeRealAudioFile(filePath: string): StereoBuffer {
   const ext = path.extname(filePath).toLowerCase();
   if (ext === '.wav') {
-    return decodePcmWav(new Uint8Array(fs.readFileSync(filePath)));
+    return decodeWavBytes(new Uint8Array(fs.readFileSync(filePath))).buffer;
   }
   const tmpWav = path.join(os.tmpdir(), `quantune_real_decode_${Date.now()}.wav`);
   try {
     execFileSync('ffmpeg', ['-y', '-i', filePath, '-ac', '2', '-c:a', 'pcm_s24le', tmpWav], {
       stdio: 'ignore',
     });
-    return decodePcmWav(new Uint8Array(fs.readFileSync(tmpWav)));
+    return decodeWavBytes(new Uint8Array(fs.readFileSync(tmpWav))).buffer;
   } finally {
     if (fs.existsSync(tmpWav)) fs.unlinkSync(tmpWav);
   }
@@ -197,9 +136,13 @@ test(
       assert.ok(result.session.masteringProfile.id.length > 0, 'Mastering profile must be selected');
       assert.ok(result.session.sourceIntegrityVerified, 'Source buffer SHA-256 integrity must hold');
 
-      // 8-9. Write 24-bit WAV output to temp path, reopen from disk, re-decode & re-verify technical measurements
+      // 8-9. Write 24-bit WAV output to temp path, reopen from disk, re-decode & verify file metrics == on-screen session.afterAnalysis
       if (result.session.qcReport.approved) {
         assert.ok(result.finalWavBytes && result.finalWavBytes.length > 44);
+        assert.equal(result.session.finalMeasurementsSource, 'exported-wav');
+        assert.equal(result.session.postExportComparison?.withinTolerance, true);
+        assert.equal(result.session.finalMasterVerification?.postExportAnalysisVerified, true);
+
         const outTmpPath = path.join(os.tmpdir(), `quantune_real_out_${Date.now()}.wav`);
         try {
           fs.writeFileSync(outTmpPath, result.finalWavBytes);
@@ -207,14 +150,48 @@ test(
           const headerCheck = verifyWav24BitHeader(readBackBytes, settings.exportSampleRate);
           assert.equal(headerCheck.valid, true, `Exported WAV header invalid: ${headerCheck.error}`);
 
-          const reopenedBuffer = decodePcmWav(readBackBytes);
+          const { buffer: reopenedBuffer, header: reopenedHeader } = decodeWavBytes(readBackBytes);
+          assert.equal(reopenedHeader.sampleFormat, 'PCM_INT_24');
+          assert.equal(reopenedHeader.sampleRate, settings.exportSampleRate);
+
           const reopenedAnalysis = analyzeAudioBuffer(reopenedBuffer, { fastMode: false });
+          // Displayed on-screen final metrics MUST match the re-opened disk WAV measurements identically
+          assert.equal(
+            result.session.afterAnalysis.integratedLufs,
+            reopenedAnalysis.integratedLufs,
+            `On-screen LUFS (${result.session.afterAnalysis.integratedLufs}) != re-opened disk WAV LUFS (${reopenedAnalysis.integratedLufs})`
+          );
+          assert.equal(
+            result.session.afterAnalysis.truePeakDbtp,
+            reopenedAnalysis.truePeakDbtp,
+            `On-screen True Peak (${result.session.afterAnalysis.truePeakDbtp}) != re-opened disk WAV True Peak (${reopenedAnalysis.truePeakDbtp})`
+          );
+          assert.equal(
+            result.session.afterAnalysis.clippedSamples,
+            reopenedAnalysis.clippedSamples,
+            'On-screen clipping count must match re-opened disk WAV'
+          );
+          assert.equal(
+            result.session.afterAnalysis.dynamicRangeDr,
+            reopenedAnalysis.dynamicRangeDr,
+            'On-screen DR must match re-opened disk WAV'
+          );
+          assert.equal(
+            result.session.afterAnalysis.phaseCorrelation,
+            reopenedAnalysis.phaseCorrelation,
+            'On-screen phase correlation must match re-opened disk WAV'
+          );
+          assert.equal(
+            result.session.afterAnalysis.stereoWidth,
+            reopenedAnalysis.stereoWidth,
+            'On-screen stereo width must match re-opened disk WAV'
+          );
           assert.ok(
             reopenedAnalysis.truePeakDbtp <= -1.2,
             `Re-opened WAV 4x True Peak exceeded ceiling: ${reopenedAnalysis.truePeakDbtp} dBTP`
           );
           assert.ok(
-            reopenedAnalysis.clippedSamples <= 10,
+            reopenedAnalysis.clippedSamples <= 2,
             `Re-opened WAV clipped samples exceeded threshold: ${reopenedAnalysis.clippedSamples}`
           );
           assert.ok(

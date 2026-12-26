@@ -76,6 +76,59 @@ export const QualityControlView: React.FC<QualityControlViewProps> = ({
               {session.qcReport.loudnessMatchedNote}
             </p>
 
+            {session.postExportComparison && (
+              <div className="bg-[#0E1118] border border-[#222938] rounded-md p-4 space-y-2.5 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-semibold text-[#F8FAFC]">
+                    Export Sonrası Yeniden Açılan WAV Bağımsız Ölçüm Karşılaştırması ({session.postExportComparison.decodedFormat} · {session.postExportComparison.decodedSampleRate / 1000} kHz · {session.postExportComparison.decodedChannels} ch)
+                  </span>
+                  <span
+                    className={`font-mono-tabular font-semibold ${
+                      session.postExportComparison.withinTolerance ? 'text-[#16A34A]' : 'text-[#DC2626]'
+                    }`}
+                  >
+                    {session.postExportComparison.withinTolerance ? 'Tolerans İçinde Doğrulandı' : 'Tolerans Dışı — İndirme Engellendi'}
+                  </span>
+                </div>
+                <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3 font-mono-tabular">
+                  <div>
+                    <div className="text-[#8B97AD] font-sans">Integrated LUFS</div>
+                    <div className="text-[#94A3B8]">Önce: {session.postExportComparison.preExportLufs.toFixed(2)}</div>
+                    <div className="text-[#F8FAFC] font-semibold">
+                      WAV: {session.postExportComparison.exportedLufs.toFixed(2)} (Δ{session.postExportComparison.lufsDeltaLu >= 0 ? '+' : ''}{session.postExportComparison.lufsDeltaLu.toFixed(2)} LU)
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-[#8B97AD] font-sans">4x True Peak</div>
+                    <div className="text-[#94A3B8]">Önce: {session.postExportComparison.preExportTruePeakDbtp.toFixed(2)} dBTP</div>
+                    <div className="text-[#F8FAFC] font-semibold">
+                      WAV: {session.postExportComparison.exportedTruePeakDbtp.toFixed(2)} dBTP (Δ{session.postExportComparison.truePeakDeltaDb >= 0 ? '+' : ''}{session.postExportComparison.truePeakDeltaDb.toFixed(2)} dB)
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-[#8B97AD] font-sans">Clipping</div>
+                    <div className="text-[#94A3B8]">Önce: {session.postExportComparison.preExportClippedSamples}</div>
+                    <div className="text-[#F8FAFC] font-semibold">WAV: {session.postExportComparison.exportedClippedSamples} smp</div>
+                  </div>
+                  <div>
+                    <div className="text-[#8B97AD] font-sans">Dinamik Aralık</div>
+                    <div className="text-[#94A3B8]">Önce: DR {session.postExportComparison.preExportDynamicRangeDr.toFixed(1)}</div>
+                    <div className="text-[#F8FAFC] font-semibold">WAV: DR {session.postExportComparison.exportedDynamicRangeDr.toFixed(1)}</div>
+                  </div>
+                  <div>
+                    <div className="text-[#8B97AD] font-sans">Faz Korelasyonu</div>
+                    <div className="text-[#94A3B8]">Önce: {session.postExportComparison.preExportPhaseCorrelation.toFixed(3)}</div>
+                    <div className="text-[#F8FAFC] font-semibold">WAV: {session.postExportComparison.exportedPhaseCorrelation.toFixed(3)}</div>
+                  </div>
+                  <div>
+                    <div className="text-[#8B97AD] font-sans">Stereo Genişlik</div>
+                    <div className="text-[#94A3B8]">Önce: %{session.postExportComparison.preExportStereoWidth.toFixed(1)}</div>
+                    <div className="text-[#F8FAFC] font-semibold">WAV: %{session.postExportComparison.exportedStereoWidth.toFixed(1)}</div>
+                  </div>
+                </div>
+              </div>
+            )}
+
             {session.qcReport.failedChecks.length > 0 && (
               <div className="bg-[#DC2626]/10 border border-[#DC2626]/35 rounded-md p-4 space-y-2.5 text-xs">
                 <div className="flex items-center gap-2 font-semibold text-[#FECACA]">
@@ -480,7 +533,11 @@ export const ExportCenterView: React.FC<ExportCenterViewProps> = ({
   onDownloadWindowsPackage,
 }) => {
   const canExport = Boolean(
-    session && processedBuffer && session.qcReport.approved && session.sourceIntegrityVerified
+    session &&
+      processedBuffer &&
+      session.qcReport.approved &&
+      session.sourceIntegrityVerified &&
+      session.finalMasterVerification?.postExportAnalysisVerified
   );
 
   return (
@@ -489,7 +546,7 @@ export const ExportCenterView: React.FC<ExportCenterViewProps> = ({
         <div className="pb-4 border-b border-[#202736]">
           <h1 className="text-xl font-semibold text-[#F8FAFC]">Export Center</h1>
           <p className="text-xs text-[#8B97AD] mt-1">
-            Final dosyalar yalnızca Bağımsız Kalite Kontrol onayından geçtikten sonra dışa aktarılır. Kaynak kalitesi gereksiz yere düşürülmez.
+            Final dosyalar yalnızca export sonrası yeniden açılan WAV bağımsız kalite kontrol onayından geçtikten sonra dışa aktarılır. Kaynak kalitesi gereksiz yere düşürülmez.
           </p>
         </div>
 
@@ -499,13 +556,20 @@ export const ExportCenterView: React.FC<ExportCenterViewProps> = ({
           </p>
         ) : (
           <div className="space-y-4">
-            {session.qcReport.approved ? (
+            {canExport ? (
               <div className="flex flex-wrap items-center justify-between gap-2 bg-[#0E1118] border border-[#222938] rounded-md px-4 py-3 text-xs">
                 <div className="flex items-center gap-2 text-[#E6EAF2]">
                   <CheckCircle2 className="w-4 h-4 text-[#16A34A] shrink-0" />
                   <span>
-                    Onaylı Master: <strong>{session.fileName}</strong> · {session.afterAnalysis.integratedLufs.toFixed(1)} LUFS ·{' '}
+                    Export Sonrası Doğrulanmış Master: <strong>{session.fileName}</strong> · {session.afterAnalysis.integratedLufs.toFixed(1)} LUFS ·{' '}
                     {session.afterAnalysis.truePeakDbtp.toFixed(2)} dBTP · DR {session.afterAnalysis.dynamicRangeDr.toFixed(1)}
+                    {session.postExportComparison && (
+                      <>
+                        {' '}· ({session.postExportComparison.decodedFormat} · ΔLUFS {session.postExportComparison.lufsDeltaLu >= 0 ? '+' : ''}
+                        {session.postExportComparison.lufsDeltaLu.toFixed(2)} · ΔTP {session.postExportComparison.truePeakDeltaDb >= 0 ? '+' : ''}
+                        {session.postExportComparison.truePeakDeltaDb.toFixed(2)})
+                      </>
+                    )}
                   </span>
                 </div>
                 <span className="font-mono-tabular text-[#8B97AD]">Kaynak SHA-256: {session.sha256.slice(0, 12)}</span>

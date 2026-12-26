@@ -5,13 +5,19 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { analyzeAudioBuffer } from './analysisEngine';
 import {
   buildWindowsDesktopPackageZip,
   computeBytesSha256,
+  encodeWav24Bit,
   verifyWav24BitHeader,
 } from './exportEngine';
 import { MASTERING_QUALITY_POLICY } from './masteringProfiles';
 import { computeBufferSha256, runOneClickPipeline } from './orchestrator';
+import {
+  auditExportedWavBytes,
+  comparePreAndPostExportAnalysis,
+} from './qualityControlEngine';
 import {
   computeBlobSha256,
   computeStereoBufferSha256Sync,
@@ -19,6 +25,13 @@ import {
 } from './sha256';
 import { synthesizeDemoTrack } from './synthesizer';
 import type { EngineSettings, StereoBuffer } from './types';
+import {
+  decodeWavBytes,
+  parseWavHeader,
+  WAVE_FORMAT_EXTENSIBLE,
+  WAVE_FORMAT_IEEE_FLOAT,
+  WAVE_FORMAT_PCM,
+} from './wavCodec';
 
 const DEFAULT_SETTINGS: EngineSettings = {
   chunkSizeFrames: 32768,
@@ -342,4 +355,293 @@ test('Integrity 9: Raw original file SHA-256 mismatch strictly blocks export eve
   assert.equal(result.session.qcReport.approved, false);
   assert.equal(result.finalWavBytes, null, 'Export MUST be blocked if raw original file SHA-256 mismatches');
   assert.equal(result.steps[10].status, 'error');
+});
+
+function buildCustomWavBytes(options: {
+  audioFormat: number;
+  bitsPerSample: number;
+  channels?: number;
+  sampleRate?: number;
+  samples: number[]; // interleaved values in [-1, 1]
+  includeJunkChunk?: boolean;
+  extensibleSubFormat?: number;
+}): Uint8Array {
+  const channels = options.channels ?? 2;
+  const sampleRate = options.sampleRate ?? 48000;
+  const bitsPerSample = options.bitsPerSample;
+  const bytesPerSample = Math.max(1, bitsPerSample / 8);
+  const blockAlign = channels * bytesPerSample;
+  const byteRate = sampleRate * blockAlign;
+  const numSamples = options.samples.length;
+  const dataSize = numSamples * bytesPerSample;
+
+  const isExtensible = options.audioFormat === WAVE_FORMAT_EXTENSIBLE;
+  const fmtChunkSize = isExtensible ? 40 : 16;
+  const junkChunkTotal = options.includeJunkChunk ? 12 : 0; // 8-byte header + 4-byte payload
+  const totalSize = 12 + junkChunkTotal + (8 + fmtChunkSize) + (8 + dataSize);
+
+  const buf = new ArrayBuffer(totalSize);
+  const view = new DataView(buf);
+  const bytes = new Uint8Array(buf);
+  const writeStr = (off: number, s: string) => {
+    for (let i = 0; i < s.length; i++) bytes[off + i] = s.charCodeAt(i);
+  };
+
+  writeStr(0, 'RIFF');
+  view.setUint32(4, totalSize - 8, true);
+  writeStr(8, 'WAVE');
+
+  let pos = 12;
+  if (options.includeJunkChunk) {
+    writeStr(pos, 'JUNK');
+    view.setUint32(pos + 4, 4, true);
+    pos += 12;
+  }
+
+  writeStr(pos, 'fmt ');
+  view.setUint32(pos + 4, fmtChunkSize, true);
+  const fmtPayload = pos + 8;
+  view.setUint16(fmtPayload + 0, options.audioFormat, true);
+  view.setUint16(fmtPayload + 2, channels, true);
+  view.setUint32(fmtPayload + 4, sampleRate, true);
+  view.setUint32(fmtPayload + 8, byteRate, true);
+  view.setUint16(fmtPayload + 12, blockAlign, true);
+  view.setUint16(fmtPayload + 14, bitsPerSample, true);
+
+  if (isExtensible) {
+    view.setUint16(fmtPayload + 16, 22, true); // cbSize
+    view.setUint16(fmtPayload + 18, bitsPerSample, true); // wValidBitsPerSample
+    view.setUint32(fmtPayload + 20, 3, true); // dwChannelMask (FL | FR)
+    view.setUint16(fmtPayload + 24, options.extensibleSubFormat ?? WAVE_FORMAT_PCM, true);
+    view.setUint16(fmtPayload + 26, 0, true);
+    const guidTail = [0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71];
+    for (let i = 0; i < guidTail.length; i++) {
+      bytes[fmtPayload + 28 + i] = guidTail[i];
+    }
+  }
+  pos = fmtPayload + fmtChunkSize;
+
+  writeStr(pos, 'data');
+  view.setUint32(pos + 4, dataSize, true);
+  let dp = pos + 8;
+
+  const effectiveFmt = isExtensible
+    ? (options.extensibleSubFormat ?? WAVE_FORMAT_PCM)
+    : options.audioFormat;
+
+  for (let i = 0; i < numSamples; i++) {
+    const v = options.samples[i];
+    if (effectiveFmt === WAVE_FORMAT_IEEE_FLOAT && bitsPerSample === 32) {
+      view.setFloat32(dp, v, true);
+      dp += 4;
+    } else if (bitsPerSample === 16) {
+      view.setInt16(dp, Math.round(v * 32767), true);
+      dp += 2;
+    } else if (bitsPerSample === 24) {
+      const iv = Math.round(v * 8388607);
+      bytes[dp] = iv & 0xff;
+      bytes[dp + 1] = (iv >> 8) & 0xff;
+      bytes[dp + 2] = (iv >> 16) & 0xff;
+      dp += 3;
+    } else if (bitsPerSample === 32) {
+      view.setInt32(dp, Math.round(v * 2147483647), true);
+      dp += 4;
+    } else {
+      dp += bytesPerSample;
+    }
+  }
+  return bytes;
+}
+
+test('Integrity 10: WAV reader distinguishes 16/24/32-bit PCM Integer vs 32-bit IEEE Float (+ Extensible) and rejects unsupported formats', () => {
+  const refSamples = [0.5, -0.5, 0.25, -0.75, 0.0, 0.125, -0.25, 0.625];
+
+  // 16-bit PCM Integer
+  const wav16 = buildCustomWavBytes({ audioFormat: WAVE_FORMAT_PCM, bitsPerSample: 16, samples: refSamples });
+  const dec16 = decodeWavBytes(wav16);
+  assert.equal(dec16.header.sampleFormat, 'PCM_INT_16');
+  assert.equal(dec16.header.audioFormat, 1);
+  assert.ok(Math.abs(dec16.buffer.left[0] - 0.5) < 1e-4);
+  assert.ok(Math.abs(dec16.buffer.right[1] - -0.75) < 1e-4);
+
+  // 24-bit PCM Integer (with leading JUNK chunk)
+  const wav24 = buildCustomWavBytes({
+    audioFormat: WAVE_FORMAT_PCM,
+    bitsPerSample: 24,
+    samples: refSamples,
+    includeJunkChunk: true,
+  });
+  const dec24 = decodeWavBytes(wav24);
+  assert.equal(dec24.header.sampleFormat, 'PCM_INT_24');
+  assert.ok(Math.abs(dec24.buffer.left[0] - 0.5) < 1e-6);
+  assert.ok(Math.abs(dec24.buffer.right[3] - 0.625) < 1e-6);
+
+  // 32-bit PCM Integer (audioFormat = 1, bits = 32) — MUST decode as Int32, NEVER as Float32!
+  const wav32Int = buildCustomWavBytes({ audioFormat: WAVE_FORMAT_PCM, bitsPerSample: 32, samples: refSamples });
+  const dec32Int = decodeWavBytes(wav32Int);
+  assert.equal(dec32Int.header.sampleFormat, 'PCM_INT_32');
+  assert.equal(dec32Int.header.effectiveFormat, WAVE_FORMAT_PCM);
+  assert.ok(Math.abs(dec32Int.buffer.left[0] - 0.5) < 1e-6, `32-bit Int PCM misdecoded: ${dec32Int.buffer.left[0]}`);
+  assert.ok(Math.abs(dec32Int.buffer.right[0] - -0.5) < 1e-6, `32-bit Int PCM misdecoded: ${dec32Int.buffer.right[0]}`);
+  assert.ok(Math.abs(dec32Int.buffer.right[1] - -0.75) < 1e-6);
+
+  // 32-bit IEEE Float (audioFormat = 3, bits = 32)
+  const wav32Float = buildCustomWavBytes({
+    audioFormat: WAVE_FORMAT_IEEE_FLOAT,
+    bitsPerSample: 32,
+    samples: refSamples,
+  });
+  const dec32Float = decodeWavBytes(wav32Float);
+  assert.equal(dec32Float.header.sampleFormat, 'IEEE_FLOAT_32');
+  assert.equal(dec32Float.header.effectiveFormat, WAVE_FORMAT_IEEE_FLOAT);
+  assert.ok(Math.abs(dec32Float.buffer.left[0] - 0.5) < 1e-6);
+  assert.ok(Math.abs(dec32Float.buffer.right[1] - -0.75) < 1e-6);
+
+  // WAVE_FORMAT_EXTENSIBLE wrapping 32-bit PCM Int & 32-bit IEEE Float
+  const wavExtInt = buildCustomWavBytes({
+    audioFormat: WAVE_FORMAT_EXTENSIBLE,
+    extensibleSubFormat: WAVE_FORMAT_PCM,
+    bitsPerSample: 32,
+    samples: refSamples,
+  });
+  const decExtInt = decodeWavBytes(wavExtInt);
+  assert.equal(decExtInt.header.sampleFormat, 'PCM_INT_32');
+  assert.ok(Math.abs(decExtInt.buffer.left[0] - 0.5) < 1e-6);
+
+  const wavExtFloat = buildCustomWavBytes({
+    audioFormat: WAVE_FORMAT_EXTENSIBLE,
+    extensibleSubFormat: WAVE_FORMAT_IEEE_FLOAT,
+    bitsPerSample: 32,
+    samples: refSamples,
+  });
+  const decExtFloat = decodeWavBytes(wavExtFloat);
+  assert.equal(decExtFloat.header.sampleFormat, 'IEEE_FLOAT_32');
+  assert.ok(Math.abs(decExtFloat.buffer.right[1] - -0.75) < 1e-6);
+
+  // Unsupported format codes and bit depths MUST throw explicit descriptive errors
+  const adpcmWav = buildCustomWavBytes({ audioFormat: 0x0002, bitsPerSample: 16, samples: refSamples });
+  assert.throws(() => parseWavHeader(adpcmWav), /Desteklenmeyen WAV ses format kodu/);
+
+  const aLawWav = buildCustomWavBytes({ audioFormat: 0x0006, bitsPerSample: 8, samples: refSamples });
+  assert.throws(() => parseWavHeader(aLawWav), /Desteklenmeyen WAV ses format kodu/);
+
+  const pcm8Wav = buildCustomWavBytes({ audioFormat: WAVE_FORMAT_PCM, bitsPerSample: 8, samples: refSamples });
+  assert.throws(() => parseWavHeader(pcm8Wav), /Desteklenmeyen PCM Integer WAV bit derinliği/);
+
+  const float64Wav = buildCustomWavBytes({ audioFormat: WAVE_FORMAT_IEEE_FLOAT, bitsPerSample: 64, samples: refSamples });
+  assert.throws(() => parseWavHeader(float64Wav), /Desteklenmeyen IEEE Float WAV bit derinliği/);
+});
+
+test('Integrity 11: Post-export disk WAV re-open & re-measurement matches on-screen session.afterAnalysis exactly', async () => {
+  const source = synthesizeDemoTrack('first-light-benchmark', 3.0, 44100);
+  const result = await runOneClickPipeline({
+    fileName: 'post_export_parity_test.wav',
+    sourceFormat: 'wav',
+    sourceBuffer: source,
+    settings: DEFAULT_SETTINGS,
+  });
+
+  assert.equal(result.session.qcReport.approved, true);
+  assert.equal(result.session.finalMeasurementsSource, 'exported-wav');
+  assert.ok(result.session.postExportComparison, 'postExportComparison must be populated');
+  assert.equal(result.session.postExportComparison?.withinTolerance, true);
+  assert.equal(result.session.finalMasterVerification?.postExportAnalysisVerified, true);
+  assert.ok(result.finalWavBytes && result.finalWavBytes.length > 44);
+
+  // Write final WAV to disk, re-open, decode 24-bit PCM, re-measure with analyzeAudioBuffer
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'quantune_post_export_'));
+  const wavPath = path.join(tmpDir, 'master_24bit.wav');
+  try {
+    fs.writeFileSync(wavPath, result.finalWavBytes!);
+    const diskBytes = new Uint8Array(fs.readFileSync(wavPath));
+    const { buffer: reopenedBuf, header: reopenedHeader } = decodeWavBytes(diskBytes);
+    assert.equal(reopenedHeader.sampleFormat, 'PCM_INT_24');
+    assert.equal(reopenedHeader.sampleRate, 48000);
+    assert.equal(reopenedHeader.channels, 2);
+
+    const diskAnalysis = analyzeAudioBuffer(reopenedBuf, { fastMode: false });
+    const uiAfter = result.session.afterAnalysis;
+
+    assert.equal(uiAfter.integratedLufs, diskAnalysis.integratedLufs, 'UI LUFS must come from exported WAV');
+    assert.equal(uiAfter.truePeakDbtp, diskAnalysis.truePeakDbtp, 'UI True Peak must come from exported WAV');
+    assert.equal(uiAfter.clippedSamples, diskAnalysis.clippedSamples, 'UI clipping must come from exported WAV');
+    assert.equal(uiAfter.dynamicRangeDr, diskAnalysis.dynamicRangeDr, 'UI DR must come from exported WAV');
+    assert.equal(uiAfter.phaseCorrelation, diskAnalysis.phaseCorrelation, 'UI phase must come from exported WAV');
+    assert.equal(uiAfter.stereoWidth, diskAnalysis.stereoWidth, 'UI stereo width must come from exported WAV');
+
+    const postQcItem = result.session.qcReport.checks.find((c) => c.id === 'qc-post-export-wav');
+    assert.ok(postQcItem, 'QC report must include qc-post-export-wav check');
+    assert.equal(postQcItem?.verdict, 'passed');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Integrity 12: Post-export WAV QC fails and blocks export when LUFS or True Peak drifts outside tolerance', async () => {
+  const source = synthesizeDemoTrack('first-light-benchmark', 2.5, 44100);
+  const beforeAnalysis = analyzeAudioBuffer(source, { fastMode: false });
+
+  // Run pipeline normally first to obtain valid preExportAfterAnalysis and master buffer
+  const cleanRun = await runOneClickPipeline({
+    fileName: 'tolerance_gate_test.wav',
+    sourceFormat: 'wav',
+    sourceBuffer: source,
+    settings: DEFAULT_SETTINGS,
+  });
+  assert.equal(cleanRun.session.qcReport.approved, true);
+  const preExportAfter = cleanRun.session.preExportAfterAnalysis ?? cleanRun.session.afterAnalysis;
+
+  // Create a tampered 24-bit WAV with +1.8 dB gain shift (exceeds ±0.35 LU & ±0.35 dB True Peak tolerance + ceiling!)
+  const gainLin = Math.pow(10, 1.8 / 20);
+  const tamperedBuf: StereoBuffer = {
+    left: cleanRun.processedBuffer.left.map((v) => v * gainLin),
+    right: cleanRun.processedBuffer.right.map((v) => v * gainLin),
+    sampleRate: cleanRun.processedBuffer.sampleRate,
+    duration: cleanRun.processedBuffer.duration,
+  };
+  const tamperedWav = encodeWav24Bit(tamperedBuf, 48000);
+
+  const audit = auditExportedWavBytes({
+    wavBytes: tamperedWav,
+    beforeAnalysis,
+    preExportAfterAnalysis: preExportAfter,
+    rollbacks: [],
+    targetLufs: cleanRun.session.masteringProfile.targetLufs,
+    expectedSampleFormat: 'PCM_INT_24',
+    expectedSampleRate: 48000,
+  });
+
+  assert.equal(audit.postExportComparison.withinTolerance, false, 'Drifted WAV must breach post-export tolerance');
+  assert.equal(audit.postExportComparison.lufsWithinTolerance, false, 'LUFS drift must fail tolerance');
+  assert.equal(audit.qcReport.approved, false, 'Out-of-tolerance exported WAV MUST fail QC');
+  assert.equal(audit.qcReport.overallStatus, 'DİKKAT GEREKTİRİR');
+  assert.ok(
+    audit.qcReport.failedChecks.some((c) => c.id === 'qc-post-export-wav'),
+    'Failed checks must include qc-post-export-wav'
+  );
+
+  // Also test pure tolerance boundaries directly: 0.20 LU / 0.15 dB passes; 0.55 LU > 0.50 LU fails; 0.45 dB > 0.35 dB fails
+  const dummyHeader = parseWavHeader(cleanRun.finalWavBytes!);
+  const passCmp = comparePreAndPostExportAnalysis(
+    preExportAfter,
+    { ...preExportAfter, integratedLufs: preExportAfter.integratedLufs + 0.2, truePeakDbtp: preExportAfter.truePeakDbtp - 0.15 },
+    dummyHeader
+  );
+  assert.equal(passCmp.withinTolerance, true);
+
+  const failLufsCmp = comparePreAndPostExportAnalysis(
+    preExportAfter,
+    { ...preExportAfter, integratedLufs: preExportAfter.integratedLufs + 0.55 },
+    dummyHeader
+  );
+  assert.equal(failLufsCmp.lufsWithinTolerance, false);
+  assert.equal(failLufsCmp.withinTolerance, false);
+
+  const failTpCmp = comparePreAndPostExportAnalysis(
+    preExportAfter,
+    { ...preExportAfter, truePeakDbtp: preExportAfter.truePeakDbtp + 0.45 },
+    dummyHeader
+  );
+  assert.equal(failTpCmp.truePeakWithinTolerance, false);
+  assert.equal(failTpCmp.withinTolerance, false);
 });

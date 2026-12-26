@@ -2,6 +2,27 @@ import { clamp, resampleBuffer } from './fft';
 import { buildSharedProfilesSnapshot, MASTERING_QUALITY_POLICY } from './masteringProfiles';
 import { computeBytesSha256 as computeStreamingBytesSha256 } from './sha256';
 import type { FinalMasterVerification, StereoBuffer } from './types';
+import {
+  decodeWavBytes,
+  parseWavHeader,
+  WAVE_FORMAT_EXTENSIBLE,
+  WAVE_FORMAT_IEEE_FLOAT,
+  WAVE_FORMAT_PCM,
+  type DecodedWavResult,
+  type ParsedWavHeader,
+  type WavSampleFormat,
+} from './wavCodec';
+
+export {
+  decodeWavBytes,
+  parseWavHeader,
+  WAVE_FORMAT_EXTENSIBLE,
+  WAVE_FORMAT_IEEE_FLOAT,
+  WAVE_FORMAT_PCM,
+  type DecodedWavResult,
+  type ParsedWavHeader,
+  type WavSampleFormat,
+};
 
 const MAX_RIFF_DATA_BYTES = 0xfffffff0 - 44; // 32-bit RIFF WAV hard limit (~4 GB)
 const SAFE_BROWSER_WAV_BYTES = 256 * 1024 * 1024; // 256 MB safe single-allocation ceiling
@@ -167,14 +188,20 @@ export function encodeWav24Bit(source: StereoBuffer, targetSampleRate = 48000): 
 }
 
 /**
- * Step 11 dedicated worker: allocates, encodes, header-verifies, and SHA-256 hashes the final
- * 24-bit Stereo WAV master buffer bound to a specific runId.
+ * Step 11 dedicated worker: allocates, encodes, header-verifies, SHA-256 hashes,
+ * optionally disk-readback verifies, and re-opens/decodes the final 24-bit Stereo PCM WAV
+ * master buffer bound to a specific runId.
  */
 export async function prepareFinalMasterBuffer(
   source: StereoBuffer,
   targetSampleRate: number,
   runId: string
-): Promise<{ wavBytes: Uint8Array; verification: FinalMasterVerification }> {
+): Promise<{
+  wavBytes: Uint8Array;
+  decodedBuffer: StereoBuffer;
+  decodedHeader: ParsedWavHeader;
+  verification: FinalMasterVerification;
+}> {
   const wavBytes = encodeWav24Bit(source, targetSampleRate);
   const header = verifyWav24BitHeader(wavBytes, targetSampleRate);
   if (!header.valid) {
@@ -218,8 +245,25 @@ export async function prepareFinalMasterBuffer(
     }
   }
 
+  // Re-open & decode the actual exported 24-bit PCM WAV bytes (verifying format code & sample data)
+  const decoded = decodeWavBytes(wavBytes);
+  if (
+    decoded.header.effectiveFormat !== WAVE_FORMAT_PCM ||
+    decoded.header.sampleFormat !== 'PCM_INT_24' ||
+    decoded.header.bitsPerSample !== 24 ||
+    decoded.header.channels !== 2 ||
+    decoded.header.sampleRate !== targetSampleRate ||
+    decoded.header.numFrames !== header.numFrames
+  ) {
+    throw new Error(
+      `prepareFinalMasterBuffer: Yeniden açılan WAV format uyuşmazlığı (${decoded.header.sampleFormat} / ${decoded.header.sampleRate} Hz / ${decoded.header.channels} ch / ${decoded.header.numFrames} frame)`
+    );
+  }
+
   return {
     wavBytes,
+    decodedBuffer: decoded.buffer,
+    decodedHeader: decoded.header,
     verification: {
       runId,
       sampleRate: header.sampleRate,
@@ -231,6 +275,7 @@ export async function prepareFinalMasterBuffer(
       wavSha256,
       diskVerified,
       diskReadbackSha256,
+      decodedFormat: decoded.header.sampleFormat,
     },
   };
 }

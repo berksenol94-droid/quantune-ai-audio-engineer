@@ -30,7 +30,6 @@ import { analyzeAudioBuffer, GENRE_LABELS } from './dsp/analysisEngine';
 import { ABMode, decodeAudioFile, DualABAudioPlayer } from './dsp/audioPlayer';
 import {
   buildWindowsDesktopPackageZip,
-  encodeWav24Bit,
   transcodeViaLocalFfmpeg,
   triggerBlobDownload,
 } from './dsp/exportEngine';
@@ -414,19 +413,23 @@ export default function App() {
   };
 
   const handleExportWav = () => {
-    if (!processedBuffer || !session?.qcReport.approved || !session.sourceIntegrityVerified) {
+    if (
+      !processedBuffer ||
+      !session?.qcReport.approved ||
+      !session.sourceIntegrityVerified ||
+      !session.finalMasterVerification?.postExportAnalysisVerified ||
+      !preparedWavBytes ||
+      preparedWavBytes.runId !== session.runId
+    ) {
       setErrorBanner(
-        'Dışa aktarım engellendi: Zorunlu kalite kontrolü (QC) ve tam SHA-256 kaynak bütünlüğü onaylanmadan çıktı indirilemez.'
+        'Dışa aktarım engellendi: Export sonrası bağımsız WAV kalite kontrolü (QC) ve tam SHA-256 kaynak bütünlüğü onaylanmadan WAV indirilemez.'
       );
       return;
     }
     setExportBusy('wav');
     setExportMessage(null);
     try {
-      const wavBytes =
-        preparedWavBytes && preparedWavBytes.runId === session.runId
-          ? preparedWavBytes.bytes
-          : encodeWav24Bit(processedBuffer, settings.exportSampleRate);
+      const wavBytes = preparedWavBytes.bytes;
       const blob = new Blob([wavBytes.buffer as ArrayBuffer], { type: 'audio/wav' });
       const outName = `${baseExportName}_QUANTUNE_${buildExportStamp()}_${session.runId}_24bit_${settings.exportSampleRate / 1000}kHz.wav`;
       triggerBlobDownload(blob, outName);
@@ -434,7 +437,7 @@ export default function App() {
         ? ` · WAV SHA-256: ${session.finalMasterVerification.wavSha256.slice(0, 12)}…`
         : '';
       setExportMessage(
-        `Yeni çıktı oluşturuldu: ${outName} (${(wavBytes.length / 1024).toFixed(0)} KB · 24-bit PCM${shaHint} · Orijinal dosya korundu)`
+        `Yeni çıktı oluşturuldu: ${outName} (${(wavBytes.length / 1024).toFixed(0)} KB · 24-bit PCM · Export Sonrası QC Onaylı${shaHint} · Orijinal dosya korundu)`
       );
     } finally {
       setExportBusy(null);
@@ -442,9 +445,14 @@ export default function App() {
   };
 
   const handleExportTranscode = async (format: 'mp3' | 'flac') => {
-    if (!processedBuffer || !session?.qcReport.approved || !session.sourceIntegrityVerified) {
+    if (
+      !processedBuffer ||
+      !session?.qcReport.approved ||
+      !session.sourceIntegrityVerified ||
+      !session.finalMasterVerification?.postExportAnalysisVerified
+    ) {
       setErrorBanner(
-        'Dışa aktarım engellendi: Zorunlu kalite kontrolü (QC) ve tam SHA-256 kaynak bütünlüğü onaylanmadan çıktı indirilemez.'
+        'Dışa aktarım engellendi: Export sonrası bağımsız WAV kalite kontrolü (QC) ve tam SHA-256 kaynak bütünlüğü onaylanmadan çıktı indirilemez.'
       );
       return;
     }

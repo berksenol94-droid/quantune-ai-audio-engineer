@@ -4,11 +4,13 @@ import { MASTERING_QUALITY_POLICY } from './masteringProfiles';
 import type {
   AnalysisReport,
   BandDeltaRow,
+  PostExportComparison,
   QcCheckItem,
   QualityControlReport,
   RollbackEvent,
   StereoBuffer,
 } from './types';
+import { decodeWavBytes, type ParsedWavHeader, type WavSampleFormat } from './wavCodec';
 
 export interface StageGateDecision {
   accepted: boolean;
@@ -193,7 +195,85 @@ export function verifyProcessedAudioBuffer(buf: StereoBuffer | null | undefined)
 }
 
 /**
- * Full 9-Point Mandatory Independent Quality Control Audit with explicit acceptance thresholds:
+ * Compares pre-export mastering measurements against independent measurements taken from
+ * the re-opened, decoded final WAV file using explicit LUFS and True Peak tolerances.
+ */
+export function comparePreAndPostExportAnalysis(
+  preExport: AnalysisReport,
+  exported: AnalysisReport,
+  decodedHeader: ParsedWavHeader,
+  tolerances?: { lufsLu?: number; truePeakDb?: number }
+): PostExportComparison {
+  const lufsToleranceLu = tolerances?.lufsLu ?? MASTERING_QUALITY_POLICY.maxPostExportLufsDeltaLu;
+  const truePeakToleranceDb =
+    tolerances?.truePeakDb ?? MASTERING_QUALITY_POLICY.maxPostExportTruePeakDeltaDb;
+
+  const lufsDeltaLu = Number((exported.integratedLufs - preExport.integratedLufs).toFixed(2));
+  const truePeakDeltaDb = Number((exported.truePeakDbtp - preExport.truePeakDbtp).toFixed(2));
+
+  const lufsWithinTolerance =
+    Number.isFinite(lufsDeltaLu) && Math.abs(lufsDeltaLu) <= lufsToleranceLu;
+  const truePeakWithinTolerance =
+    Number.isFinite(truePeakDeltaDb) && Math.abs(truePeakDeltaDb) <= truePeakToleranceDb;
+
+  return {
+    preExportLufs: preExport.integratedLufs,
+    exportedLufs: exported.integratedLufs,
+    lufsDeltaLu,
+    lufsToleranceLu,
+    lufsWithinTolerance,
+    preExportTruePeakDbtp: preExport.truePeakDbtp,
+    exportedTruePeakDbtp: exported.truePeakDbtp,
+    truePeakDeltaDb,
+    truePeakToleranceDb,
+    truePeakWithinTolerance,
+    preExportDynamicRangeDr: preExport.dynamicRangeDr,
+    exportedDynamicRangeDr: exported.dynamicRangeDr,
+    preExportPhaseCorrelation: preExport.phaseCorrelation,
+    exportedPhaseCorrelation: exported.phaseCorrelation,
+    preExportStereoWidth: preExport.stereoWidth,
+    exportedStereoWidth: exported.stereoWidth,
+    preExportClippedSamples: preExport.clippedSamples,
+    exportedClippedSamples: exported.clippedSamples,
+    decodedFormat: decodedHeader.sampleFormat,
+    decodedSampleRate: decodedHeader.sampleRate,
+    decodedBitDepth: decodedHeader.bitsPerSample,
+    decodedChannels: decodedHeader.channels,
+    decodedFrames: decodedHeader.numFrames,
+    withinTolerance: lufsWithinTolerance && truePeakWithinTolerance,
+  };
+}
+
+export function createPostExportConsistencyQcCheck(
+  comparison: PostExportComparison
+): QcCheckItem {
+  const lufsSign = comparison.lufsDeltaLu >= 0 ? '+' : '';
+  const tpSign = comparison.truePeakDeltaDb >= 0 ? '+' : '';
+  return {
+    id: 'qc-post-export-wav',
+    metric: '10. Export Sonrası WAV Bağımsız Ölçüm Tutarlılığı',
+    beforeValue: `${comparison.preExportLufs.toFixed(2)} LUFS · ${comparison.preExportTruePeakDbtp.toFixed(2)} dBTP`,
+    afterValue: `${comparison.exportedLufs.toFixed(2)} LUFS (Δ${lufsSign}${comparison.lufsDeltaLu.toFixed(2)} LU) · ${comparison.exportedTruePeakDbtp.toFixed(2)} dBTP (Δ${tpSign}${comparison.truePeakDeltaDb.toFixed(2)} dB)`,
+    threshold: `|ΔLUFS| ≤ ${comparison.lufsToleranceLu.toFixed(2)} LU · |ΔTP| ≤ ${comparison.truePeakToleranceDb.toFixed(2)} dB (${comparison.decodedFormat})`,
+    verdict: comparison.withinTolerance ? 'passed' : 'failed',
+    note: comparison.withinTolerance
+      ? `Yeniden açılan ${comparison.decodedFormat} / ${comparison.decodedSampleRate} Hz WAV ölçümleri export öncesi mastering raporuyla tolerans içinde eşleşti (DR ${comparison.exportedDynamicRangeDr.toFixed(1)}, Faz ${comparison.exportedPhaseCorrelation.toFixed(3)}, Genişlik %${comparison.exportedStereoWidth.toFixed(1)}, Clip ${comparison.exportedClippedSamples}).`
+      : `Export sonrası WAV ölçüm sapması tolerans dışı: ${
+          !comparison.lufsWithinTolerance
+            ? `|ΔLUFS| ${Math.abs(comparison.lufsDeltaLu).toFixed(2)} LU > ${comparison.lufsToleranceLu.toFixed(2)} LU`
+            : ''
+        }${
+          !comparison.lufsWithinTolerance && !comparison.truePeakWithinTolerance ? ' · ' : ''
+        }${
+          !comparison.truePeakWithinTolerance
+            ? `|ΔTP| ${Math.abs(comparison.truePeakDeltaDb).toFixed(2)} dB > ${comparison.truePeakToleranceDb.toFixed(2)} dB`
+            : ''
+        } — dışa aktarım engellendi.`,
+  };
+}
+
+/**
+ * Full Mandatory Independent Quality Control Audit with explicit acceptance thresholds:
  * 1. Faz korelasyonu
  * 2. Mono uyumluluğu
  * 3. Frekans dengesi (8 bant — 250-500 Hz korumalı)
@@ -203,13 +283,15 @@ export function verifyProcessedAudioBuffer(buf: StereoBuffer | null | undefined)
  * 7. Loudness (ITU-R BS.1770-4, gereksiz artış korumalı) ve 4x Oversampled True Peak (≤ -1.20 dBTP)
  * 8. Dinamik aralık (DR koruma)
  * 9. İşlenmiş dosyanın gerçek ses doğrulaması
+ * 10. (Post-export) Yeniden açılan final WAV vs export öncesi ölçüm tutarlılığı
  */
 export function runIndependentQualityAudit(
   before: AnalysisReport,
   after: AnalysisReport,
   rollbacks: RollbackEvent[],
   targetLufs: number,
-  processedBuffer?: StereoBuffer
+  processedBuffer?: StereoBuffer,
+  postExportComparison?: PostExportComparison | null
 ): QualityControlReport {
   const checks: QcCheckItem[] = [];
   const bandDeltas = computeEightBandDeltas(before, after);
@@ -375,11 +457,22 @@ export function runIndependentQualityAudit(
     id: 'qc-audio-verify',
     metric: '9. İşlenmiş Dosya Gerçek Ses Doğrulaması',
     beforeValue: 'Kaynak SHA-256 Kilitli',
-    afterValue: audioCheck.passed ? 'Doğrulandı' : 'Hata',
+    afterValue: audioCheck.passed
+      ? postExportComparison
+        ? `WAV ${postExportComparison.decodedBitDepth}-bit Doğrulandı`
+        : 'Doğrulandı'
+      : 'Hata',
     threshold: '0 NaN/Inf · Sessiz değil · Geçerli 24-bit WAV RIFF',
     verdict: audioCheck.passed ? 'passed' : 'failed',
-    note: audioCheck.detail,
+    note: postExportComparison && audioCheck.passed
+      ? `Export sonrası yeniden açılan ${postExportComparison.decodedFormat} / ${postExportComparison.decodedSampleRate} Hz WAV doğrulandı (${postExportComparison.decodedFrames.toLocaleString('tr-TR')} frame · 0 NaN)`
+      : audioCheck.detail,
   });
+
+  // 10. Post-Export WAV Independent Consistency Gate (when auditing the actual exported WAV bytes)
+  if (postExportComparison) {
+    checks.push(createPostExportConsistencyQcCheck(postExportComparison));
+  }
 
   const failedChecks = checks.filter((c) => c.verdict === 'failed');
   const approved = failedChecks.length === 0;
@@ -397,12 +490,19 @@ export function runIndependentQualityAudit(
       : 'Hiçbir modül veya mastering aşaması geri alma gerektirmedi; tüm aşamalar faz, tonal denge, vokal doğallığı, 4x True Peak (≤ -1.20 dBTP) ve dinamik aralık eşiklerini ilk denemede geçti.';
 
   const gainShift = after.integratedLufs - before.integratedLufs;
-  const loudnessMatchedNote = `Standart: ${after.lufsStandard} + ${after.truePeakMethod} (Tavan ≤ -1.20 dBTP). Eşit ses yüksekliği A/B telafisi ${gainShift >= 0 ? '-' : '+'}${Math.abs(gainShift).toFixed(1)} dB; ses yüksekliği artışı tek başına kalite artışı kabul edilmez.`;
+  const loudnessMatchedNote = `Standart: ${after.lufsStandard} + ${after.truePeakMethod} (Tavan ≤ -1.20 dBTP)${
+    postExportComparison
+      ? ` · Nihai ölçümler yeniden açılan ${postExportComparison.decodedFormat} / ${postExportComparison.decodedSampleRate / 1000} kHz WAV dosyasından hesaplandı`
+      : ''
+  }. Eşit ses yüksekliği A/B telafisi ${gainShift >= 0 ? '-' : '+'}${Math.abs(gainShift).toFixed(1)} dB; ses yüksekliği artışı tek başına kalite artışı kabul edilmez.`;
 
+  const totalCount = checks.length;
   const summary = approved
     ? rollbacks.length > 0
-      ? `${rollbacks.length} kalite düşüren modül tekil olarak geri alındı; başarılı modüller korunarak 9 zorunlu kalite kontrolünün tamamı onaylandı.`
-      : 'Final master 9 zorunlu bağımsız kalite kontrolünün tamamından (faz, mono, 8-bant denge, kick-bas, vokal doğallığı, stereo, ~-14 LUFS / -1.2 dBTP True Peak, dinamik aralık ve gerçek PCM doğrulama) geçti.'
+      ? `${rollbacks.length} kalite düşüren modül tekil olarak geri alındı; başarılı modüller korunarak ${totalCount} zorunlu kalite kontrolünün tamamı onaylandı.`
+      : postExportComparison
+        ? `Export sonrası yeniden açılan 24-bit WAV dosyası ${totalCount} zorunlu bağımsız kalite kontrolünün tamamından (faz, mono, 8-bant denge, kick-bas, vokal doğallığı, stereo, ~-14 LUFS / -1.2 dBTP True Peak, dinamik aralık, gerçek PCM ve WAV tutarlılığı) geçti.`
+        : `Final master ${totalCount} zorunlu bağımsız kalite kontrolünün tamamından (faz, mono, 8-bant denge, kick-bas, vokal doğallığı, stereo, ~-14 LUFS / -1.2 dBTP True Peak, dinamik aralık ve gerçek PCM doğrulama) geçti.`
     : `${failedChecks.length} zorunlu kalite kontrolü başarısız oldu (${failedChecks
         .map((f) => `${f.metric}: ${f.afterValue} [Eşik: ${f.threshold}]`)
         .join(' · ')}); çıkış dosyası onaylanmadı ve dışa aktarım engellendi.`;
@@ -418,5 +518,78 @@ export function runIndependentQualityAudit(
     loudnessMatchedNote,
     audioVerificationPassed: audioCheck.passed,
     summary,
+  };
+}
+
+export interface ExportedWavAuditParams {
+  wavBytes: Uint8Array;
+  beforeAnalysis: AnalysisReport;
+  preExportAfterAnalysis: AnalysisReport;
+  rollbacks: RollbackEvent[];
+  targetLufs: number;
+  genreHint?: AnalysisReport['genre'];
+  expectedSampleFormat?: WavSampleFormat;
+  expectedSampleRate?: number;
+  tolerances?: { lufsLu?: number; truePeakDb?: number };
+}
+
+export interface ExportedWavAuditResult {
+  decodedBuffer: StereoBuffer;
+  decodedHeader: ParsedWavHeader;
+  exportedAnalysis: AnalysisReport;
+  postExportComparison: PostExportComparison;
+  qcReport: QualityControlReport;
+}
+
+/**
+ * Post-Export Independent Audit Gate:
+ * 1. Re-opens and validates the exported WAV container & fmt audio format code.
+ * 2. Decodes genuine PCM samples back into Float32 StereoBuffer.
+ * 3. Re-measures Integrated LUFS, 4x True Peak, clipping, DR, phase correlation,
+ *    stereo width, and 8-band spectrum with the exact same `analyzeAudioBuffer` engine.
+ * 4. Compares exported WAV metrics against pre-export mastering report within explicit tolerances.
+ * 5. Runs full independent QC directly on the exported WAV PCM buffer & analysis.
+ */
+export function auditExportedWavBytes(params: ExportedWavAuditParams): ExportedWavAuditResult {
+  const { buffer: decodedBuffer, header: decodedHeader } = decodeWavBytes(params.wavBytes);
+
+  if (params.expectedSampleFormat && decodedHeader.sampleFormat !== params.expectedSampleFormat) {
+    throw new Error(
+      `Export sonrası WAV format uyuşmazlığı: beklenen ${params.expectedSampleFormat}, okunan ${decodedHeader.sampleFormat}`
+    );
+  }
+  if (params.expectedSampleRate && decodedHeader.sampleRate !== params.expectedSampleRate) {
+    throw new Error(
+      `Export sonrası WAV örnekleme hızı uyuşmazlığı: beklenen ${params.expectedSampleRate} Hz, okunan ${decodedHeader.sampleRate} Hz`
+    );
+  }
+
+  const exportedAnalysis = analyzeAudioBuffer(decodedBuffer, {
+    fastMode: false,
+    genreHint: params.genreHint,
+  });
+
+  const postExportComparison = comparePreAndPostExportAnalysis(
+    params.preExportAfterAnalysis,
+    exportedAnalysis,
+    decodedHeader,
+    params.tolerances
+  );
+
+  const qcReport = runIndependentQualityAudit(
+    params.beforeAnalysis,
+    exportedAnalysis,
+    params.rollbacks,
+    params.targetLufs,
+    decodedBuffer,
+    postExportComparison
+  );
+
+  return {
+    decodedBuffer,
+    decodedHeader,
+    exportedAnalysis,
+    postExportComparison,
+    qcReport,
   };
 }

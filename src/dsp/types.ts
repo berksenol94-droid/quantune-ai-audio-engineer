@@ -280,6 +280,33 @@ export interface StepErrorInfo {
   stackTrace: string;
 }
 
+export interface PostExportComparison {
+  preExportLufs: number;
+  exportedLufs: number;
+  lufsDeltaLu: number;
+  lufsToleranceLu: number;
+  lufsWithinTolerance: boolean;
+  preExportTruePeakDbtp: number;
+  exportedTruePeakDbtp: number;
+  truePeakDeltaDb: number;
+  truePeakToleranceDb: number;
+  truePeakWithinTolerance: boolean;
+  preExportDynamicRangeDr: number;
+  exportedDynamicRangeDr: number;
+  preExportPhaseCorrelation: number;
+  exportedPhaseCorrelation: number;
+  preExportStereoWidth: number;
+  exportedStereoWidth: number;
+  preExportClippedSamples: number;
+  exportedClippedSamples: number;
+  decodedFormat: 'PCM_INT_16' | 'PCM_INT_24' | 'PCM_INT_32' | 'IEEE_FLOAT_32';
+  decodedSampleRate: number;
+  decodedBitDepth: number;
+  decodedChannels: number;
+  decodedFrames: number;
+  withinTolerance: boolean;
+}
+
 export interface FinalMasterVerification {
   runId: string;
   sampleRate: number;
@@ -291,6 +318,9 @@ export interface FinalMasterVerification {
   wavSha256: string;
   diskVerified: boolean;
   diskReadbackSha256?: string;
+  decodedFormat?: 'PCM_INT_16' | 'PCM_INT_24' | 'PCM_INT_32' | 'IEEE_FLOAT_32';
+  postExportAnalysisVerified?: boolean;
+  postExportComparison?: PostExportComparison;
 }
 
 export interface PipelineStep {
@@ -333,6 +363,9 @@ export interface ProjectSession {
   createdAt: string;
   beforeAnalysis: AnalysisReport;
   afterAnalysis: AnalysisReport;
+  preExportAfterAnalysis?: AnalysisReport;
+  postExportComparison?: PostExportComparison | null;
+  finalMeasurementsSource?: 'exported-wav' | 'pre-export-buffer';
   repairModules: ModuleExecutionLog[];
   mixingModules: ModuleExecutionLog[];
   masteringProfile: MasteringProfile;
