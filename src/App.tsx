@@ -41,6 +41,7 @@ import {
   runOneClickPipeline,
 } from './dsp/orchestrator';
 import { compareWithReference } from './dsp/referenceEngine';
+import { computeBlobSha256 } from './dsp/sha256';
 import {
   DEMO_TRACK_PRESETS,
   synthesizeDemoTrack,
@@ -130,6 +131,7 @@ export default function App() {
   const [sourceOrigin, setSourceOrigin] = useState<'user' | 'synthetic'>('synthetic');
   const [sourceBuffer, setSourceBuffer] = useState<StereoBuffer | null>(null);
   const [sourceSha256, setSourceSha256] = useState<string | null>(null);
+  const [sourceFileSha256, setSourceFileSha256] = useState<string | null>(null);
   const [previewAnalysis, setPreviewAnalysis] = useState<AnalysisReport | null>(null);
 
   const [processedBuffer, setProcessedBuffer] = useState<StereoBuffer | null>(null);
@@ -206,7 +208,13 @@ export default function App() {
   }, [settings.loudnessMatchedAB]);
 
   const loadSourceAudio = useCallback(
-    async (buf: StereoBuffer, name: string, format: string, origin: 'user' | 'synthetic') => {
+    async (
+      buf: StereoBuffer,
+      name: string,
+      format: string,
+      origin: 'user' | 'synthetic',
+      rawFileSha256: string | null = null
+    ) => {
       setErrorBanner(null);
       setExportMessage(null);
       playerRef.current?.stop();
@@ -218,6 +226,7 @@ export default function App() {
       setSourceFormat(format);
       setSourceOrigin(origin);
       setSourceBuffer(buf);
+      setSourceFileSha256(rawFileSha256);
       setProcessedBuffer(null);
       setPreparedWavBytes(null);
       setSession(null);
@@ -247,12 +256,13 @@ export default function App() {
     try {
       setErrorBanner(null);
       const ext = file.name.split('.').pop()?.toLowerCase() || 'wav';
-      const buf = await decodeAudioFile(file);
+      // Stream-hash 100% of raw uploaded file bytes (4 MB slices) alongside audio decoding
+      const [rawSha, buf] = await Promise.all([computeBlobSha256(file), decodeAudioFile(file)]);
       // Do not carry synthetic test references onto a real user upload unless user re-enables explicitly
       if (referenceAudio?.origin === 'synthetic') {
         setSettings((s) => (s.referenceMatchEnabled ? { ...s, referenceMatchEnabled: false } : s));
       }
-      await loadSourceAudio(buf, file.name, ext, 'user');
+      await loadSourceAudio(buf, file.name, ext, 'user', rawSha);
     } catch (err) {
       setErrorBanner(
         err instanceof Error
@@ -292,6 +302,8 @@ export default function App() {
         fileName,
         sourceFormat,
         sourceBuffer,
+        expectedSourceSha256: sourceSha256 ?? undefined,
+        sourceFileSha256: sourceFileSha256 ?? undefined,
         settings,
         disabledRepairModules,
         stems,
@@ -380,8 +392,10 @@ export default function App() {
   };
 
   const handleExportWav = () => {
-    if (!processedBuffer || !session?.qcReport.approved) {
-      setErrorBanner('Dışa aktarım engellendi: Zorunlu kalite kontrolü (QC) onaylanmadan çıktı indirilemez.');
+    if (!processedBuffer || !session?.qcReport.approved || !session.sourceIntegrityVerified) {
+      setErrorBanner(
+        'Dışa aktarım engellendi: Zorunlu kalite kontrolü (QC) ve tam SHA-256 kaynak bütünlüğü onaylanmadan çıktı indirilemez.'
+      );
       return;
     }
     setExportBusy('wav');
@@ -406,8 +420,10 @@ export default function App() {
   };
 
   const handleExportTranscode = async (format: 'mp3' | 'flac') => {
-    if (!processedBuffer || !session?.qcReport.approved) {
-      setErrorBanner('Dışa aktarım engellendi: Zorunlu kalite kontrolü (QC) onaylanmadan çıktı indirilemez.');
+    if (!processedBuffer || !session?.qcReport.approved || !session.sourceIntegrityVerified) {
+      setErrorBanner(
+        'Dışa aktarım engellendi: Zorunlu kalite kontrolü (QC) ve tam SHA-256 kaynak bütünlüğü onaylanmadan çıktı indirilemez.'
+      );
       return;
     }
     setExportBusy(format);

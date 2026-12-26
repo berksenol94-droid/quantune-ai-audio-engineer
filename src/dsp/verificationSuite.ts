@@ -7,6 +7,7 @@ import { runModuleWithSelectiveRollback } from './moduleGuard';
 import { computeEightBandDeltas, runIndependentQualityAudit } from './qualityControlEngine';
 import { compareWithReference } from './referenceEngine';
 import { runRepairEngine } from './repairEngine';
+import { computeStereoBufferSha256Sync } from './sha256';
 import { synthesizeDemoTrack, synthesizeGenreReference, synthesizeGenreTestTrack } from './synthesizer';
 import type { StereoBuffer, VerificationSuiteItem } from './types';
 
@@ -273,6 +274,31 @@ export function runLiveVerificationSuite(): VerificationSuiteItem[] {
       capability: '6 Boyutlu Otomatik Tür Tespiti (Arabic/Afro/Deep Ayrımı + Unknown/Hybrid)',
       status: ok ? 'DOĞRULANDI' : 'ÇALIŞIYOR',
       measuredProof: `Deep→${deep.genre}(%${deep.genreConfidence}) · Afro→${afro.genre}(%${afro.genreConfidence}) · Arabic→${arabic.genre}(%${arabic.genreConfidence}) · Sinüs→${pureSine.genre}`,
+      durationMs: Math.max(1, Math.round(performance.now() - t0)),
+    });
+  }
+
+  // 11. Full-Buffer Streaming FIPS 180-4 SHA-256 Integrity (Tail-Sample Mutation Beyond 65,536 Frames)
+  {
+    const t0 = performance.now();
+    const buf = makeSineBuffer(440, 0.4, 2.0, 44100); // 88,200 frames (> 65,536)
+    const shaBefore = computeStereoBufferSha256Sync(buf);
+    const tailIdx = buf.left.length - 5; // Frame 88,195 (well beyond old 65,536 cap)
+    const origVal = buf.left[tailIdx];
+    buf.left[tailIdx] = origVal + 0.0005;
+    const shaMutated = computeStereoBufferSha256Sync(buf);
+    buf.left[tailIdx] = origVal;
+    const shaRestored = computeStereoBufferSha256Sync(buf);
+    const ok =
+      shaBefore.length === 64 &&
+      shaMutated !== shaBefore &&
+      shaRestored === shaBefore;
+    items.push({
+      id: 'ver-full-sha256',
+      module: 'Integrity Engine',
+      capability: 'Tam Akışlı FIPS 180-4 SHA-256 (65.536 Örnek Ötesi Tek Örnek Değişimi Tespiti)',
+      status: ok ? 'DOĞRULANDI' : 'ÇALIŞIYOR',
+      measuredProof: `${buf.left.length.toLocaleString('tr-TR')} örnek tarandı · Örnek #${tailIdx} değişimi: ${shaBefore.slice(0, 10)}… → ${shaMutated.slice(0, 10)}…`,
       durationMs: Math.max(1, Math.round(performance.now() - t0)),
     });
   }

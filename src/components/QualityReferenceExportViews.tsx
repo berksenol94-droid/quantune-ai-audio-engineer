@@ -479,7 +479,9 @@ export const ExportCenterView: React.FC<ExportCenterViewProps> = ({
   onExportFlac,
   onDownloadWindowsPackage,
 }) => {
-  const canExport = Boolean(session && processedBuffer && session.qcReport.approved);
+  const canExport = Boolean(
+    session && processedBuffer && session.qcReport.approved && session.sourceIntegrityVerified
+  );
 
   return (
     <div className="space-y-6">

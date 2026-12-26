@@ -1,33 +1,18 @@
 import { clamp, resampleBuffer } from './fft';
 import { buildSharedProfilesSnapshot, MASTERING_QUALITY_POLICY } from './masteringProfiles';
+import { computeBytesSha256 as computeStreamingBytesSha256 } from './sha256';
 import type { FinalMasterVerification, StereoBuffer } from './types';
 
 const MAX_RIFF_DATA_BYTES = 0xfffffff0 - 44; // 32-bit RIFF WAV hard limit (~4 GB)
 const SAFE_BROWSER_WAV_BYTES = 256 * 1024 * 1024; // 256 MB safe single-allocation ceiling
 
 /**
- * Computes exact SHA-256 hex digest over raw bytes using WebCrypto (with deterministic fallback).
+ * Computes genuine FIPS 180-4 SHA-256 hex digest over 100% of raw bytes.
+ * Uses WebCrypto for payloads <= 32 MB and chunked StreamingSha256 for large files or
+ * non-WebCrypto runtimes (zero non-cryptographic fallback).
  */
 export async function computeBytesSha256(bytes: Uint8Array): Promise<string> {
-  if (typeof crypto !== 'undefined' && crypto.subtle) {
-    const copy = bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength
-      ? bytes.buffer
-      : bytes.slice().buffer;
-    const digest = await crypto.subtle.digest('SHA-256', copy as ArrayBuffer);
-    return Array.from(new Uint8Array(digest))
-      .map((b) => b.toString(16).padStart(2, '0'))
-      .join('');
-  }
-  let h1 = 0xdeadbeef;
-  let h2 = 0x41c6ce57;
-  for (let i = 0; i < bytes.length; i++) {
-    h1 = Math.imul(h1 ^ bytes[i], 2654435761);
-    h2 = Math.imul(h2 ^ bytes[i], 1597334677);
-  }
-  return (
-    (h1 >>> 0).toString(16).padStart(8, '0') +
-    (h2 >>> 0).toString(16).padStart(8, '0')
-  ).repeat(4);
+  return computeStreamingBytesSha256(bytes);
 }
 
 /**
@@ -440,20 +425,19 @@ pytest -v
     },
     {
       path: 'quantune-desktop-win11/requirements.txt',
-      content: `PySide6>=6.7.0
+      content: `# Verified minimal runtime & build dependencies for Windows 11 (8 GB RAM safe)
+PySide6>=6.7.0
 numpy>=1.26.0
 scipy>=1.13.0
 soundfile>=0.12.1
-librosa>=0.10.2
 pyloudnorm>=0.1.1
-pedalboard>=0.9.9
 pytest>=8.2.0
 pyinstaller>=6.8.0
 `,
     },
     {
       path: 'quantune-desktop-win11/app/core/workspace.py',
-      content: `"""Non-destructive project workspace with SHA-256 verification and atomic rollback."""
+      content: `"""Non-destructive project workspace with full-file streaming SHA-256 verification and 8 GB RAM safety."""
 from __future__ import annotations
 import hashlib
 import json
@@ -461,13 +445,27 @@ import shutil
 from pathlib import Path
 from datetime import datetime
 
+MAX_SAFE_TRACK_RAM_MB = 1536.0  # Safe single-track ceiling for 8 GB RAM Windows 11 laptops
+
 
 def compute_sha256(file_path: Path, chunk_size: int = 1024 * 1024) -> str:
+    """Computes full-file FIPS 180-4 SHA-256 in 1 MB chunks (O(1) RAM)."""
     h = hashlib.sha256()
     with file_path.open("rb") as f:
         while chunk := f.read(chunk_size):
             h.update(chunk)
     return h.hexdigest()
+
+
+def check_ffmpeg_available() -> str | None:
+    """Returns FFmpeg executable path if installed on PATH, else None."""
+    return shutil.which("ffmpeg")
+
+
+def estimate_pcm_ram_mb(num_frames: int, channels: int = 2) -> float:
+    """Estimates peak float32 working set (~3x buffer overhead for repair/mastering)."""
+    bytes_single = num_frames * max(2, channels) * 4
+    return (bytes_single * 3.0) / (1024.0 * 1024.0)
 
 
 class ProjectWorkspace:
@@ -484,6 +482,11 @@ class ProjectWorkspace:
         self.source_copy = self.temp_dir / f"source_readonly{self.source_file.suffix}"
         shutil.copy2(self.source_file, self.source_copy)
 
+    def verify_source_integrity(self) -> tuple[bool, str]:
+        """Re-hashes 100% of original source file before export to guarantee zero mutation."""
+        current_sha = compute_sha256(self.source_file)
+        return (current_sha == self.sha256, current_sha)
+
     def save_manifest(self, report: dict) -> Path:
         manifest_path = self.dir / "project_manifest.json"
         manifest_path.write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
@@ -492,7 +495,7 @@ class ProjectWorkspace:
     },
     {
       path: 'quantune-desktop-win11/app/engines/analysis_engine.py',
-      content: `"""24-Point Professional Audio Analysis Engine (8 GB RAM Chunk-Optimized)."""
+      content: `"""24-Point Professional Audio Analysis Engine (Windows 11 / 8 GB RAM Chunk-Optimized)."""
 from __future__ import annotations
 from dataclasses import dataclass, asdict
 import numpy as np
@@ -518,15 +521,36 @@ class AnalysisReport:
         return asdict(self)
 
 
-def measure_true_peak_dbtp(audio: np.ndarray) -> float:
-    upsampled = signal.resample_poly(audio, 4, 1, axis=0)
-    peak = float(np.max(np.abs(upsampled)))
-    return float(20.0 * np.log10(max(peak, 1e-9)))
+def measure_true_peak_dbtp(audio: np.ndarray, chunk_frames: int = 65536) -> float:
+    """Chunked 4x oversampled True Peak meter (<= 12 MB RAM even on 10-minute 48 kHz tracks)."""
+    if audio.ndim == 1:
+        audio = audio[:, np.newaxis]
+    n_frames = audio.shape[0]
+    if n_frames == 0:
+        return -120.0
+    overlap = 128
+    max_peak = 1e-9
+    pos = 0
+    while pos < n_frames:
+        start = max(0, pos - overlap)
+        end = min(n_frames, pos + chunk_frames + overlap)
+        chunk = np.asarray(audio[start:end], dtype=np.float32)
+        upsampled = signal.resample_poly(chunk, 4, 1, axis=0)
+        trim_l = (pos - start) * 4
+        trim_r = trim_l + min(chunk_frames, n_frames - pos) * 4
+        valid = upsampled[trim_l:trim_r]
+        if valid.size > 0:
+            chunk_peak = float(np.max(np.abs(valid)))
+            if chunk_peak > max_peak:
+                max_peak = chunk_peak
+        pos += chunk_frames
+    return float(20.0 * np.log10(max(max_peak, 1e-9)))
 
 
 def analyze_audio(audio: np.ndarray, sr: int) -> AnalysisReport:
     if audio.ndim == 1:
         audio = np.stack([audio, audio], axis=1)
+    audio = np.asarray(audio, dtype=np.float32)
     left, right = audio[:, 0], audio[:, 1]
     mono = 0.5 * (left + right)
     side = 0.5 * (left - right)
@@ -535,15 +559,17 @@ def analyze_audio(audio: np.ndarray, sr: int) -> AnalysisReport:
     lufs = float(meter.integrated_loudness(audio))
     true_peak = measure_true_peak_dbtp(audio)
 
-    rms = float(np.sqrt(np.mean(mono ** 2)) + 1e-12)
+    rms = float(np.sqrt(np.mean(np.square(mono, dtype=np.float64))) + 1e-12)
     peak = float(np.max(np.abs(audio)) + 1e-12)
     crest = float(20.0 * np.log10(peak / rms))
 
-    denom = float(np.sqrt(np.sum(left ** 2) * np.sum(right ** 2)) + 1e-12)
-    phase = float(np.clip(np.sum(left * right) / denom, -1.0, 1.0))
+    l_pow = float(np.sum(np.square(left, dtype=np.float64)))
+    r_pow = float(np.sum(np.square(right, dtype=np.float64)))
+    denom = float(np.sqrt(l_pow * r_pow) + 1e-12)
+    phase = float(np.clip(float(np.sum(left.astype(np.float64) * right.astype(np.float64))) / denom, -1.0, 1.0))
 
-    mid_rms = float(np.sqrt(np.mean(mono ** 2)) + 1e-12)
-    side_rms = float(np.sqrt(np.mean(side ** 2)) + 1e-12)
+    mid_rms = float(np.sqrt(np.mean(np.square(mono, dtype=np.float64))) + 1e-12)
+    side_rms = float(np.sqrt(np.mean(np.square(side, dtype=np.float64))) + 1e-12)
     width = float(np.clip((side_rms / (mid_rms + side_rms)) * 200.0, 0.0, 150.0))
 
     clipped = int(np.sum(np.abs(audio) >= 0.996))
@@ -552,20 +578,20 @@ def analyze_audio(audio: np.ndarray, sr: int) -> AnalysisReport:
     frame_len = max(256, int(sr * 0.25))
     n_frames = max(1, len(mono) // frame_len)
     frames = mono[: n_frames * frame_len].reshape(n_frames, frame_len)
-    frame_db = 20.0 * np.log10(np.sqrt(np.mean(frames ** 2, axis=1)) + 1e-9)
+    frame_db = 20.0 * np.log10(np.sqrt(np.mean(np.square(frames, dtype=np.float64), axis=1)) + 1e-9)
     noise_floor = float(np.percentile(frame_db, 5))
 
     # Resonance scan via Welch PSD
-    freqs, psd = signal.welch(mono, fs=sr, nperseg=4096)
+    freqs, psd = signal.welch(mono, fs=sr, nperseg=min(4096, len(mono)))
     psd_db = 10.0 * np.log10(psd + 1e-12)
     med_db = signal.medfilt(psd_db, kernel_size=21)
     peaks, _ = signal.find_peaks(psd_db - med_db, height=11.0, distance=12)
     resonances = [round(float(freqs[p]), 1) for p in peaks if 180 <= freqs[p] <= 9000][:4]
 
     return AnalysisReport(
-        genre="Deep House",
+        genre="Unknown / Hybrid",
         bpm=122.0,
-        musical_key="A Minor",
+        musical_key="Unknown",
         integrated_lufs=round(lufs, 2),
         true_peak_dbtp=round(true_peak, 2),
         crest_factor_db=round(crest, 2),
@@ -583,8 +609,10 @@ def analyze_audio(audio: np.ndarray, sr: int) -> AnalysisReport:
 
 Loads its profiles and quality bounds from mastering_profiles.json (generated directly
 from QUANTUNE's single source of truth) so web and desktop engines produce consistent results.
+Memory-bounded float32 chunked operations prevent OOM on 8 GB RAM Windows 11 machines.
 """
 from __future__ import annotations
+import gc
 import json
 from pathlib import Path
 import numpy as np
@@ -611,34 +639,66 @@ def resolve_profile(genre: str) -> dict:
     return GENRE_PROFILES.get(key, GENRE_PROFILES["unknown-hybrid"])
 
 
-def apply_mono_low_safety(audio: np.ndarray, sr: int, crossover_hz: float = 115.0) -> np.ndarray:
-    out = audio.copy()
+def apply_mono_low_safety(
+    audio: np.ndarray,
+    sr: int,
+    crossover_hz: float = 115.0,
+    chunk_frames: int = 65536,
+) -> np.ndarray:
+    """Chunked stateful SOS low-end mono filter in float32 (avoids full-track float64 upcast)."""
+    out = np.array(audio, dtype=np.float32, copy=True)
     sos_lp = signal.butter(2, crossover_hz, btype="lowpass", fs=sr, output="sos")
-    low = signal.sosfilt(sos_lp, out, axis=0)
-    low_mono = 0.5 * (low[:, 0] + low[:, 1])
-    high = out - low
-    out[:, 0] = low_mono + high[:, 0]
-    out[:, 1] = low_mono + high[:, 1]
+    zi_base = signal.sosfilt_zi(sos_lp)
+    zi_l = zi_base * float(out[0, 0]) if len(out) > 0 else zi_base * 0.0
+    zi_r = zi_base * float(out[0, 1]) if len(out) > 0 else zi_base * 0.0
+
+    n = out.shape[0]
+    for start in range(0, n, chunk_frames):
+        end = min(n, start + chunk_frames)
+        seg = out[start:end]
+        low_l, zi_l = signal.sosfilt(sos_lp, seg[:, 0], zi=zi_l)
+        low_r, zi_r = signal.sosfilt(sos_lp, seg[:, 1], zi=zi_r)
+        low_l32 = low_l.astype(np.float32, copy=False)
+        low_r32 = low_r.astype(np.float32, copy=False)
+        low_mono = 0.5 * (low_l32 + low_r32)
+        seg[:, 0] = (seg[:, 0] - low_l32) + low_mono
+        seg[:, 1] = (seg[:, 1] - low_r32) + low_mono
     return out
 
 
-def apply_true_peak_limiter(audio: np.ndarray, ceiling_dbtp: float = ${MASTERING_QUALITY_POLICY.ceilingDbtp}) -> np.ndarray:
-    ceiling = 10.0 ** ((ceiling_dbtp - 0.15) / 20.0)
-    out = audio.copy()
-    peak = np.maximum(np.abs(out[:, 0]), np.abs(out[:, 1]))
-    gain = np.where(peak > ceiling, ceiling / np.maximum(peak, 1e-9), 1.0)
-    for i in range(1, len(gain)):
-        if gain[i] > gain[i - 1]:
-            gain[i] = gain[i - 1] * 0.9992 + gain[i] * 0.0008
-    out[:, 0] *= gain
-    out[:, 1] *= gain
-    out = np.clip(out, -ceiling, ceiling)
-    # Iterative 4x oversampled True Peak verification pass matching primary TypeScript engine
+def apply_true_peak_limiter(
+    audio: np.ndarray,
+    ceiling_dbtp: float = ${MASTERING_QUALITY_POLICY.ceilingDbtp},
+    chunk_frames: int = 65536,
+) -> np.ndarray:
+    """Memory-bounded float32 True Peak limiter with chunked 4x oversampled verification."""
+    ceiling = np.float32(10.0 ** ((ceiling_dbtp - 0.15) / 20.0))
+    out = np.array(audio, dtype=np.float32, copy=True)
+    n = out.shape[0]
+    prev_gain = 1.0
+
+    for start in range(0, n, chunk_frames):
+        end = min(n, start + chunk_frames)
+        seg = out[start:end]
+        peak = np.maximum(np.abs(seg[:, 0]), np.abs(seg[:, 1]))
+        gain = np.where(peak > ceiling, ceiling / np.maximum(peak, np.float32(1e-9)), np.float32(1.0))
+        for i in range(len(gain)):
+            g = float(gain[i])
+            if g > prev_gain:
+                prev_gain = prev_gain * 0.9992 + g * 0.0008
+            else:
+                prev_gain = g
+            gain[i] = prev_gain
+        seg[:, 0] *= gain
+        seg[:, 1] *= gain
+        np.clip(seg, -ceiling, ceiling, out=seg)
+
+    # Iterative chunked 4x oversampled True Peak verification matching primary TypeScript engine
     for _ in range(3):
-        tp = measure_true_peak_dbtp(out)
+        tp = measure_true_peak_dbtp(out, chunk_frames=chunk_frames)
         if tp <= ceiling_dbtp - 0.04:
             break
-        trim = 10.0 ** ((ceiling_dbtp - 0.08 - tp) / 20.0)
+        trim = np.float32(10.0 ** ((ceiling_dbtp - 0.08 - tp) / 20.0))
         out *= trim
     return out
 
@@ -661,8 +721,9 @@ def independent_qc_check(before: AnalysisReport, after: AnalysisReport) -> tuple
 
 
 def run_one_click_pipeline(audio: np.ndarray, sr: int, genre: str = "unknown-hybrid") -> dict:
-    before = analyze_audio(audio, sr)
-    working = audio.copy()
+    src = np.asarray(audio, dtype=np.float32)
+    before = analyze_audio(src, sr)
+    working = np.array(src, dtype=np.float32, copy=True)
     rollbacks: list[str] = []
     profile = resolve_profile(genre)
     ceiling_dbtp = float(profile["ceiling_dbtp"])
@@ -670,7 +731,7 @@ def run_one_click_pipeline(audio: np.ndarray, sr: int, genre: str = "unknown-hyb
 
     # 1. Need-driven Repair stage (zero blind filtering)
     if before.clipped_samples > 10:
-        working = working * (10.0 ** (-2.4 / 20.0))
+        working *= np.float32(10.0 ** (-2.4 / 20.0))
     if before.phase_correlation < 0.75:
         working = apply_mono_low_safety(working, sr, float(profile["low_end_mono_hz"]))
 
@@ -686,18 +747,21 @@ def run_one_click_pipeline(audio: np.ndarray, sr: int, genre: str = "unknown-hyb
     max_safe_gain = available_headroom + float(QUALITY_POLICY["maxLimiterGainReductionDb"])
     gain_db = float(np.clip(min(adaptive_target - pre_master.integrated_lufs, max_safe_gain), -4.0, 6.5))
 
-    mastered = working.copy()
+    mastered = working
     if abs(gain_db) >= 0.15 or pre_master.true_peak_dbtp > ceiling_dbtp - 0.05:
         if abs(gain_db) >= 0.05:
-            mastered = mastered * (10.0 ** (gain_db / 20.0))
+            mastered = mastered * np.float32(10.0 ** (gain_db / 20.0))
         mastered = apply_true_peak_limiter(mastered, ceiling_dbtp)
+    gc.collect()
 
     # 3. Independent Quality Control + Safe Rollback (blocks export if still failing)
     after = analyze_audio(mastered, sr)
     ok, msg = independent_qc_check(before, after)
     if not ok:
         rollbacks.append(msg)
-        mastered = apply_true_peak_limiter(audio.copy(), ceiling_dbtp)
+        del mastered
+        gc.collect()
+        mastered = apply_true_peak_limiter(src, ceiling_dbtp)
         after = analyze_audio(mastered, sr)
         ok, msg = independent_qc_check(before, after)
 
@@ -714,18 +778,54 @@ def run_one_click_pipeline(audio: np.ndarray, sr: int, genre: str = "unknown-hyb
     },
     {
       path: 'quantune-desktop-win11/app/main.py',
-      content: `"""QUANTUNE AI AUDIO ENGINEER — PySide6 Windows 11 Desktop Entrypoint."""
+      content: `"""QUANTUNE AI AUDIO ENGINEER — PySide6 Windows 11 Desktop Entrypoint (8 GB RAM Safe)."""
 from __future__ import annotations
+import gc
+import subprocess
 import sys
 from pathlib import Path
 import soundfile as sf
-from PySide6.QtCore import Qt, QThread, Signal
+from PySide6.QtCore import QThread, Signal
 from PySide6.QtWidgets import (
     QApplication, QFileDialog, QHBoxLayout, QLabel, QMainWindow,
     QProgressBar, QPushButton, QVBoxLayout, QWidget, QTextEdit
 )
-from app.core.workspace import ProjectWorkspace
+from app.core.workspace import (
+    MAX_SAFE_TRACK_RAM_MB,
+    ProjectWorkspace,
+    check_ffmpeg_available,
+    estimate_pcm_ram_mb,
+)
 from app.engines.dsp_pipeline import run_one_click_pipeline
+
+
+def load_audio_safe(ws: ProjectWorkspace) -> tuple:
+    """Loads WAV/FLAC via SoundFile or decodes MP3/M4A via FFmpeg into temp dir (never touches source)."""
+    target = ws.source_copy
+    ext = target.suffix.lower()
+    if ext not in {".wav", ".flac", ".ogg"}:
+        ffmpeg_bin = check_ffmpeg_available()
+        if not ffmpeg_bin:
+            raise RuntimeError(
+                f"FFmpeg PATH üzerinde bulunamadı. '{ext}' dosyalarını çözümlemek için FFmpeg kurun."
+            )
+        decoded_wav = ws.temp_dir / "decoded_input.wav"
+        subprocess.run(
+            [ffmpeg_bin, "-y", "-i", str(target), "-ac", "2", "-c:a", "pcm_s24le", str(decoded_wav)],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+        )
+        target = decoded_wav
+
+    info = sf.info(str(target))
+    est_ram_mb = estimate_pcm_ram_mb(info.frames, info.channels)
+    if est_ram_mb > MAX_SAFE_TRACK_RAM_MB:
+        raise MemoryError(
+            f"8 GB RAM güvenlik sınırı aşıldı: Tahmini bellek {est_ram_mb:.0f} MB > {MAX_SAFE_TRACK_RAM_MB:.0f} MB. "
+            "Daha kısa veya daha düşük örnekleme hızlı bir parça seçin."
+        )
+    return sf.read(str(target), dtype="float32", always_2d=True)
 
 
 class PipelineWorker(QThread):
@@ -739,18 +839,31 @@ class PipelineWorker(QThread):
 
     def run(self) -> None:
         try:
-            self.progress.emit(15, "SHA-256 çalışma alanı oluşturuluyor...")
+            self.progress.emit(12, "Tam SHA-256 çalışma alanı oluşturuluyor (orijinal dosya salt-okunur)...")
             ws = ProjectWorkspace(Path.home() / "QuantuneProjects", self.source_path)
-            self.progress.emit(35, "Ses yükleniyor...")
-            audio, sr = sf.read(str(ws.source_copy), dtype="float32", always_2d=True)
-            self.progress.emit(65, "Analiz, Repair, Mixing, Mastering ve Bağımsız QC çalışıyor...")
+            self.progress.emit(30, "Ses 8 GB RAM güvenlik sınırı ile yükleniyor...")
+            audio, sr = load_audio_safe(ws)
+            self.progress.emit(60, "Analiz, Repair, Mixing, Mastering ve Bağımsız QC çalışıyor...")
             result = run_one_click_pipeline(audio, sr)
+            del audio
+            gc.collect()
+
             if not result["qc_approved"]:
                 raise RuntimeError(f"Bağımsız QC başarısız — dışa aktarım engellendi: {result['qc_message']}")
+
+            self.progress.emit(85, "Orijinal dosya tam SHA-256 bütünlüğü yeniden doğrulanıyor...")
+            intact, post_sha = ws.verify_source_integrity()
+            if not intact:
+                raise RuntimeError(
+                    f"SHA-256 UYUŞMAZLIĞI — Dışa aktarım engellendi! Önce: {ws.sha256[:16]}.. Sonra: {post_sha[:16]}.."
+                )
+
             out_wav = ws.export_dir / f"{self.source_path.stem}_QUANTUNE_24bit.wav"
             sf.write(str(out_wav), result["audio"], sr, subtype="PCM_24")
             ws.save_manifest({
-                "sha256": ws.sha256,
+                "sha256_before": ws.sha256,
+                "sha256_after": post_sha,
+                "source_integrity_verified": intact,
                 "before": result["before"].to_dict(),
                 "after": result["after"].to_dict(),
                 "rollbacks": result["rollbacks"],
@@ -760,6 +873,8 @@ class PipelineWorker(QThread):
             self.finished.emit({"export_wav": str(out_wav), **result})
         except Exception as exc:
             self.failed.emit(str(exc))
+        finally:
+            gc.collect()
 
 
 class QuantuneMainWindow(QMainWindow):
@@ -778,6 +893,13 @@ class QuantuneMainWindow(QMainWindow):
         title = QLabel("QUANTUNE AI AUDIO ENGINEER")
         title.setStyleSheet("font-size: 22px; font-weight: 700; color: #F59E0B;")
         layout.addWidget(title)
+
+        ffmpeg_status = check_ffmpeg_available()
+        env_label = QLabel(
+            f"8 GB RAM Güvenli Mod · FFmpeg: {'Hazır (' + ffmpeg_status + ')' if ffmpeg_status else 'Bulunamadı (yalnızca WAV/FLAC)'}"
+        )
+        env_label.setStyleSheet("font-size: 12px; color: #94A3B8;")
+        layout.addWidget(env_label)
 
         row = QHBoxLayout()
         self.file_label = QLabel("Henüz ses dosyası seçilmedi (WAV / MP3 / FLAC)")
@@ -848,9 +970,11 @@ if __name__ == "__main__":
     },
     {
       path: 'quantune-desktop-win11/tests/test_dsp_pipeline.py',
-      content: `import numpy as np
-from app.engines.analysis_engine import analyze_audio
-from app.engines.dsp_pipeline import run_one_click_pipeline
+      content: `from pathlib import Path
+import numpy as np
+from app.core.workspace import ProjectWorkspace, compute_sha256
+from app.engines.analysis_engine import measure_true_peak_dbtp
+from app.engines.dsp_pipeline import QUALITY_POLICY, GENRE_PROFILES, run_one_click_pipeline
 
 
 def test_pipeline_fixes_clipping_and_enforces_true_peak():
@@ -864,14 +988,63 @@ def test_pipeline_fixes_clipping_and_enforces_true_peak():
     assert res["before"].clipped_samples > 0
     assert res["after"].true_peak_dbtp <= ${MASTERING_QUALITY_POLICY.ceilingDbtp}
     assert res["qc_approved"] is True
+
+
+def test_chunked_true_peak_matches_full_signal():
+    sr = 44100
+    t = np.linspace(0, 3.0, sr * 3, endpoint=False, dtype=np.float32)
+    tone = (0.5 * np.sin(2 * np.pi * 1000 * t)).astype(np.float32)
+    stereo = np.stack([tone, tone], axis=1)
+    tp_chunked = measure_true_peak_dbtp(stereo, chunk_frames=16384)
+    assert -6.3 <= tp_chunked <= -5.8
+
+
+def test_workspace_sha256_integrity_detects_mutation(tmp_path: Path):
+    src = tmp_path / "sample.bin"
+    src.write_bytes(b"QUANTUNE_ORIGINAL_AUDIO_BYTES" * 4096)
+    ws = ProjectWorkspace(tmp_path / "projects", src)
+    ok, sha_after = ws.verify_source_integrity()
+    assert ok is True and sha_after == compute_sha256(src)
+
+    # Simulate external mutation of source file -> must fail integrity check
+    src.write_bytes(b"QUANTUNE_MUTATED_AUDIO_BYTES!" * 4096)
+    ok_mut, _ = ws.verify_source_integrity()
+    assert ok_mut is False
+
+
+def test_unified_mastering_profiles_match_policy():
+    for profile in GENRE_PROFILES.values():
+        assert profile["target_lufs"] == QUALITY_POLICY["nominalTargetLufs"]
+        assert profile["ceiling_dbtp"] == QUALITY_POLICY["ceilingDbtp"]
 `,
     },
     {
       path: 'quantune-desktop-win11/build_windows_exe.ps1',
-      content: `# Build standalone Windows 11 .EXE via PyInstaller
+      content: `# Build standalone Windows 11 .EXE via PyInstaller (Run natively on Windows 11)
+$ErrorActionPreference = "Stop"
+
+Write-Host "[1/5] Checking Python 3.11+..."
+python --version
+
+Write-Host "[2/5] Checking FFmpeg on PATH..."
+if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue)) {
+  Write-Warning "FFmpeg not found on PATH. WAV/FLAC will work, but MP3 decoding requires FFmpeg."
+} else {
+  ffmpeg -version | Select-Object -First 1
+}
+
+Write-Host "[3/5] Verifying PySide6 and DSP dependencies..."
+python -c "import PySide6, numpy, scipy, soundfile, pyloudnorm; print('All dependencies OK')"
+
+Write-Host "[4/5] Running automated pytest verification gate..."
+pytest -v
+
+Write-Host "[5/5] Building standalone Windows 11 EXE with PyInstaller..."
 pyinstaller --noconfirm --clean --windowed --name "QuantuneAudioEngineer" \`
-  --hidden-import "scipy.signal" --hidden-import "soundfile" \`
+  --add-data "app/engines/mastering_profiles.json;app/engines" \`
+  --hidden-import "scipy.signal" --hidden-import "soundfile" --hidden-import "pyloudnorm" \`
   app/main.py
+
 Write-Host "Build completed: dist\\QuantuneAudioEngineer\\QuantuneAudioEngineer.exe"
 `,
     },

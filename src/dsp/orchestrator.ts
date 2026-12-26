@@ -6,6 +6,7 @@ import { runMixingEngine } from './mixingEngine';
 import { evaluateStageGate, runIndependentQualityAudit } from './qualityControlEngine';
 import { compareWithReference } from './referenceEngine';
 import { runRepairEngine } from './repairEngine';
+import { computeStereoBufferSha256 } from './sha256';
 import type {
   AnalysisReport,
   EngineSettings,
@@ -50,38 +51,11 @@ export function generateRunId(): string {
 }
 
 /**
- * Deterministic SHA-256 hash over raw PCM float bytes for non-destructive source integrity verification.
+ * Full-data streaming FIPS 180-4 SHA-256 hash over 100% of PCM stereo samples
+ * (fixed ~512 KB chunk window — zero strided skipping, zero non-SHA-256 fallback).
  */
 export async function computeBufferSha256(buf: StereoBuffer): Promise<string> {
-  // Sample deterministic stride up to 65,536 floats so hashing stays instantaneous (<5ms) on large tracks
-  const sampleCount = Math.min(65536, buf.left.length);
-  const stride = Math.max(1, Math.floor(buf.left.length / sampleCount));
-  const payload = new Float32Array(sampleCount * 2);
-  for (let i = 0; i < sampleCount; i++) {
-    const idx = i * stride;
-    payload[i * 2] = buf.left[idx];
-    payload[i * 2 + 1] = buf.right[idx];
-  }
-
-  if (typeof crypto !== 'undefined' && crypto.subtle) {
-    const digest = await crypto.subtle.digest('SHA-256', payload.buffer);
-    return Array.from(new Uint8Array(digest))
-      .map((b) => b.toString(16).padStart(2, '0'))
-      .join('');
-  }
-
-  // Pure JS fallback for environments without WebCrypto
-  let h1 = 0xdeadbeef;
-  let h2 = 0x41c6ce57;
-  const bytes = new Uint8Array(payload.buffer);
-  for (let i = 0; i < bytes.length; i++) {
-    h1 = Math.imul(h1 ^ bytes[i], 2654435761);
-    h2 = Math.imul(h2 ^ bytes[i], 1597334677);
-  }
-  return (
-    (h1 >>> 0).toString(16).padStart(8, '0') +
-    (h2 >>> 0).toString(16).padStart(8, '0')
-  ).repeat(4);
+  return computeStereoBufferSha256(buf);
 }
 
 export interface OrchestratorInput {
@@ -89,6 +63,8 @@ export interface OrchestratorInput {
   fileName: string;
   sourceFormat: string;
   sourceBuffer: StereoBuffer;
+  expectedSourceSha256?: string;
+  sourceFileSha256?: string;
   settings: EngineSettings;
   disabledRepairModules?: Set<string>;
   stems?: StemTrack[];
@@ -151,15 +127,21 @@ export async function runOneClickPipeline(input: OrchestratorInput): Promise<Orc
     emit();
   };
 
-  // Step 1: Non-destructive clone & SHA-256 verification (fresh PCM bound to runId)
+  // Step 1: Full-buffer SHA-256 verification on untouched source BEFORE cloning
   let t0 = performance.now();
-  mark(0, 'running', `[${runId}] Orijinal dosya korunuyor ve SHA-256 özeti hesaplanıyor...`);
+  mark(0, 'running', `[${runId}] Orijinal verinin tamamı üzerinden akışlı SHA-256 hesaplanıyor...`);
+  const sourceSha256Before = await computeBufferSha256(input.sourceBuffer);
   const workingSource = cloneBuffer(input.sourceBuffer);
-  const sha256 = await computeBufferSha256(workingSource);
+  const sha256 = sourceSha256Before;
+  const expectedMatchBefore =
+    !input.expectedSourceSha256 ||
+    input.expectedSourceSha256.toLowerCase() === sourceSha256Before.toLowerCase();
   mark(
     0,
-    'done',
-    `Run ${runId} · SHA-256: ${sha256.slice(0, 16)}… (Kaynak salt-okunur kilitlendi)`,
+    expectedMatchBefore ? 'done' : 'error',
+    expectedMatchBefore
+      ? `Run ${runId} · Tam SHA-256: ${sha256.slice(0, 16)}… (${input.sourceBuffer.left.length.toLocaleString('tr-TR')} örnek doğrulandı)`
+      : `SHA-256 UYUŞMAZLIĞI: Beklenen ${input.expectedSourceSha256?.slice(0, 12)}… != Ölçülen ${sha256.slice(0, 12)}…`,
     Math.round(performance.now() - t0)
   );
   await yieldFrame();
@@ -426,13 +408,65 @@ export async function runOneClickPipeline(input: OrchestratorInput): Promise<Orc
   }
   await yieldFrame();
 
-  // Step 11: Real Final Master Buffer Allocation, 24-bit WAV Encoding, Header & SHA-256 Verification
+  // Step 11: Post-Processing Source SHA-256 Integrity Check + Real 24-bit WAV Master Verification
   t0 = performance.now();
   let finalWavBytes: Uint8Array | null = null;
   let finalMasterVerification: FinalMasterVerification | null = null;
 
-  mark(10, 'running', `24-bit / ${input.settings.exportSampleRate / 1000} kHz final WAV tamponu tahsis ediliyor ve SHA-256 doğrulanıyor...`);
-  if (!qcReport.approved) {
+  mark(
+    10,
+    'running',
+    `Orijinal ses bütünlüğü (tam SHA-256) ve 24-bit / ${input.settings.exportSampleRate / 1000} kHz final WAV doğrulanıyor...`
+  );
+
+  // Re-hash 100% of original sourceBuffer AFTER full pipeline execution to prove zero mutation
+  const sourceSha256After = await computeBufferSha256(input.sourceBuffer);
+  const sourceIntegrityVerified =
+    sourceSha256After === sourceSha256Before &&
+    (!input.expectedSourceSha256 ||
+      sourceSha256After.toLowerCase() === input.expectedSourceSha256.toLowerCase());
+
+  const integrityCheckItem = {
+    id: 'qc-source-integrity',
+    metric: 'Orijinal Dosya Tam SHA-256 Bütünlüğü',
+    beforeValue: `${sourceSha256Before.slice(0, 16)}…`,
+    afterValue: `${sourceSha256After.slice(0, 16)}…`,
+    threshold: 'Birebir Eşit (0 Değişiklik)',
+    verdict: sourceIntegrityVerified ? ('passed' as const) : ('failed' as const),
+    note: sourceIntegrityVerified
+      ? 'İşlem öncesi ve sonrası tüm PCM örneklerinin SHA-256 özeti birebir eşleşti; orijinal veri değiştirilmedi.'
+      : 'KRİTİK: Orijinal kaynak verinin SHA-256 özeti işlem öncesi veya beklenen değerle uyuşmuyor — dışa aktarım engellendi.',
+  };
+
+  qcReport = {
+    ...qcReport,
+    checks: [...qcReport.checks, integrityCheckItem],
+    failedChecks: sourceIntegrityVerified
+      ? qcReport.failedChecks
+      : [...qcReport.failedChecks, integrityCheckItem],
+    approved: sourceIntegrityVerified ? qcReport.approved : false,
+    overallStatus: sourceIntegrityVerified ? qcReport.overallStatus : 'DİKKAT GEREKTİRİR',
+    summary: sourceIntegrityVerified
+      ? qcReport.summary
+      : `KRİTİK SHA-256 Bütünlük Hatası: Orijinal kaynak özet uyuşmazlığı nedeniyle dışa aktarım engellendi.`,
+  };
+
+  if (!sourceIntegrityVerified) {
+    const hashErr = new Error(
+      `Dışa aktarım engellendi — Orijinal ses SHA-256 uyuşmazlığı (Önce: ${sourceSha256Before.slice(0, 16)}…, Sonra: ${sourceSha256After.slice(0, 16)}…${input.expectedSourceSha256 ? `, Beklenen: ${input.expectedSourceSha256.slice(0, 16)}…` : ''})`
+    );
+    mark(
+      10,
+      'error',
+      'Dışa aktarım engellendi — Orijinal dosya SHA-256 uyuşmazlığı tespit edildi',
+      Math.max(2, Math.round(performance.now() - t0)),
+      {
+        failedFunction: 'runOneClickPipeline → Step11_SourceSha256IntegrityGate',
+        errorMessage: hashErr.message,
+        stackTrace: hashErr.stack || hashErr.message,
+      }
+    );
+  } else if (!qcReport.approved) {
     const failedDesc = qcReport.failedChecks
       .map((f) => `${f.metric}: ${f.afterValue} (Eşik: ${f.threshold})`)
       .join(' | ');
@@ -462,7 +496,7 @@ export async function runOneClickPipeline(input: OrchestratorInput): Promise<Orc
       mark(
         10,
         'done',
-        `24-bit / ${prepared.verification.sampleRate / 1000} kHz Stereo WAV (${(prepared.verification.byteLength / 1024).toFixed(0)} KB) · SHA-256: ${prepared.verification.wavSha256.slice(0, 12)}…${prepared.verification.diskVerified ? ' · Disk Geri Okuma Doğrulandı' : ''}`,
+        `Kaynak SHA-256 doğrulandı · 24-bit / ${prepared.verification.sampleRate / 1000} kHz WAV (${(prepared.verification.byteLength / 1024).toFixed(0)} KB) · WAV SHA-256: ${prepared.verification.wavSha256.slice(0, 12)}…${prepared.verification.diskVerified ? ' · Disk Doğrulandı' : ''}`,
         Math.max(2, Math.round(performance.now() - t0))
       );
     } catch (err) {
@@ -502,6 +536,10 @@ export async function runOneClickPipeline(input: OrchestratorInput): Promise<Orc
     fileName: input.fileName,
     sourceFormat: input.sourceFormat,
     sha256,
+    sourceSha256Before,
+    sourceSha256After,
+    sourceIntegrityVerified,
+    sourceFileSha256: input.sourceFileSha256,
     sampleRate: currentBuf.sampleRate,
     durationSec: currentBuf.duration,
     createdAt: new Date().toISOString(),

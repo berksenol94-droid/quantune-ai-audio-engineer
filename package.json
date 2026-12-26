@@ -10,8 +10,9 @@
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
-    "test": "tsx --test src/dsp/dsp.test.ts",
+    "test": "tsx --test src/dsp/dsp.test.ts src/dsp/integrity.test.ts",
     "test:dsp": "tsx --test src/dsp/dsp.test.ts",
+    "test:integrity": "tsx --test src/dsp/integrity.test.ts",
     "test:real": "tsx --test src/dsp/realFile.test.ts"
   },
   "dependencies": {

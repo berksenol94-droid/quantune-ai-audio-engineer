@@ -1,6 +1,6 @@
 import express from 'express';
 import { createServer as createViteServer } from 'vite';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -8,6 +8,22 @@ import crypto from 'node:crypto';
 
 const PORT = Number(process.env.PORT) || 3000;
 const isProd = process.env.NODE_ENV === 'production';
+const FFMPEG_AVAILABLE = spawnSync('ffmpeg', ['-version'], { stdio: 'ignore' }).status === 0;
+
+function streamFileSha256(filePath: string): Promise<{ sha256: string; byteLength: number }> {
+  return new Promise((resolve, reject) => {
+    const hash = crypto.createHash('sha256');
+    let byteLength = 0;
+    const stream = fs.createReadStream(filePath, { highWaterMark: 1024 * 1024 });
+    stream.on('data', (chunk: string | Buffer) => {
+      const buf = typeof chunk === 'string' ? Buffer.from(chunk) : chunk;
+      byteLength += buf.length;
+      hash.update(buf);
+    });
+    stream.on('error', reject);
+    stream.on('end', () => resolve({ sha256: hash.digest('hex'), byteLength }));
+  });
+}
 
 async function startServer() {
   const app = express();
@@ -21,6 +37,11 @@ async function startServer() {
       const allowed = new Set(['mp3', 'flac']);
       if (!allowed.has(format)) {
         res.status(400).json({ error: 'Unsupported format. Use mp3 or flac.' });
+        return;
+      }
+
+      if (!FFMPEG_AVAILABLE) {
+        res.status(503).json({ error: 'FFmpeg PATH üzerinde bulunamadı; MP3/FLAC dönüşümü devre dışı.' });
         return;
       }
 
@@ -95,15 +116,22 @@ async function startServer() {
         await fh.close();
         fh = null;
 
-        // Re-read closed file from disk and verify RIFF/WAVE header + SHA-256
-        const readBack = await fs.promises.readFile(outPath);
-        const riff = readBack.toString('ascii', 0, 4);
-        const wave = readBack.toString('ascii', 8, 12);
-        const channels = readBack.readUInt16LE(22);
-        const sampleRate = readBack.readUInt32LE(24);
-        const bitDepth = readBack.readUInt16LE(34);
-        const dataSize = readBack.readUInt32LE(40);
-        const diskReadbackSha256 = crypto.createHash('sha256').update(readBack).digest('hex');
+        // Re-read closed file header (44 bytes) + streaming SHA-256 (O(1) RAM on large WAVs)
+        const readFh = await fs.promises.open(outPath, 'r');
+        const headerBuf = Buffer.alloc(44);
+        try {
+          await readFh.read(headerBuf, 0, 44, 0);
+        } finally {
+          await readFh.close();
+        }
+        const { sha256: diskReadbackSha256, byteLength } = await streamFileSha256(outPath);
+
+        const riff = headerBuf.toString('ascii', 0, 4);
+        const wave = headerBuf.toString('ascii', 8, 12);
+        const channels = headerBuf.readUInt16LE(22);
+        const sampleRate = headerBuf.readUInt32LE(24);
+        const bitDepth = headerBuf.readUInt16LE(34);
+        const dataSize = headerBuf.readUInt32LE(40);
 
         const headerValid =
           riff === 'RIFF' &&
@@ -111,7 +139,7 @@ async function startServer() {
           channels === 2 &&
           bitDepth === 24 &&
           sampleRate === expectedSampleRate &&
-          44 + dataSize === readBack.length;
+          44 + dataSize === byteLength;
 
         const shaMatch = !expectedSha || diskReadbackSha256 === expectedSha;
 
@@ -119,7 +147,7 @@ async function startServer() {
           verified: headerValid && shaMatch,
           runId,
           diskReadbackSha256,
-          byteLength: readBack.length,
+          byteLength,
           sampleRate,
           bitDepth,
           channels,
@@ -139,7 +167,7 @@ async function startServer() {
   );
 
   app.get('/api/health', (_req, res) => {
-    res.json({ ok: true, engine: 'quantune-dsp-local', ffmpeg: true });
+    res.json({ ok: true, engine: 'quantune-dsp-local', ffmpeg: FFMPEG_AVAILABLE });
   });
 
   if (!isProd) {
