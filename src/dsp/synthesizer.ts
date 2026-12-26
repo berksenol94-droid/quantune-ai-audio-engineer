@@ -56,6 +56,15 @@ export const DEMO_TRACK_PRESETS: DemoTrackPreset[] = [
     musicalKey: 'F Minor',
     engineeredIssues: 'Çok düşük ortalama loudness, zayıf transient vuruşu ve dar stereo görüntü',
   },
+  {
+    id: 'organic-house-warm',
+    title: 'Desert Breeze (Organic House)',
+    subtitle: '114 BPM · G Minor · Sıcak Akustik Gövde + Doğal DR ~12',
+    genreHint: 'organic-house',
+    bpm: 114,
+    musicalKey: 'G Minor',
+    engineeredIssues: 'Doğal akustik tını ve yüksek dinamik aralık — gereksiz EQ ve sıkıştırma koruma testi',
+  },
 ];
 
 // Deterministic PRNG so demo tracks and unit tests are 100% reproducible
@@ -90,6 +99,7 @@ export function synthesizeDemoTrack(presetId: string, durationSec = 6.0, sampleR
     'afro-house-harsh': [146.83, 174.61, 220.0, 261.63],      // Dm7
     'arabic-deep-phase': [164.81, 174.61, 207.65, 246.94],    // E Phrygian Dominant
     'melodic-house-quiet': [174.61, 207.65, 261.63, 311.13],  // Fm7
+    'organic-house-warm': [196.0, 233.08, 293.66, 349.23],    // Gm7 warm acoustic
   };
   const chord = chordMap[preset.id] ?? chordMap['deep-house-clipped'];
   const subFreq = chord[0] / 4; // ~41-55 Hz
@@ -183,6 +193,16 @@ export function synthesizeDemoTrack(presetId: string, durationSec = 6.0, sampleR
       const mono = (l + r) * 0.5;
       l = mono * 0.28;
       r = mono * 0.28;
+    } else if (preset.id === 'organic-house-warm') {
+      // Warm acoustic low-mid body, gentle kick, sparse hats, natural dynamic range
+      const acousticBody =
+        (Math.sin(2 * Math.PI * 293.66 * t) * 0.14 +
+          Math.sin(2 * Math.PI * 392.0 * t) * 0.12 +
+          Math.sin(2 * Math.PI * 587.33 * t) * 0.06) *
+        (0.45 + 0.55 * Math.exp(-((barPos * 2) % 1) * 3.5));
+      const softAir = Math.sin(2 * Math.PI * 587.33 * t + 0.6) * 0.055;
+      l = (kick * 0.52 + bass * 0.48 + padL * 0.72 + acousticBody + softAir + hatTone * 0.04) * 0.72;
+      r = (kick * 0.52 + bass * 0.48 + padR * 0.72 + acousticBody - softAir + hatTone * 0.04) * 0.72;
     }
 
     left[i] = l;
@@ -198,14 +218,24 @@ export function synthesizeDemoTrack(presetId: string, durationSec = 6.0, sampleR
 }
 
 /**
- * Generates a clean reference-grade target track for Reference Matching tests.
+ * Generates a clean synthetic reference signal strictly for Reference Matching tests.
+ * Never replaces user-uploaded audio files.
  */
 export function synthesizeGenreReference(genre: GenreId, durationSec = 4.0, sampleRate = 44100): StereoBuffer {
   const numSamples = Math.round(durationSec * sampleRate);
   const left = new Float32Array(numSamples);
   const right = new Float32Array(numSamples);
   const rand = mulberry32(genre.length * 101 + 77);
-  const bpm = genre === 'arabic-deep-house' ? 118 : genre === 'afro-house' ? 120 : genre === 'melodic-house' ? 124 : 122;
+  const bpm =
+    genre === 'arabic-deep-house'
+      ? 118
+      : genre === 'afro-house'
+        ? 120
+        : genre === 'melodic-house'
+          ? 124
+          : genre === 'organic-house'
+            ? 114
+            : 122;
   const beatDur = 60 / bpm;
 
   const subWeight = genre === 'deep-house' || genre === 'arabic-deep-house' ? 0.42 : 0.36;
@@ -223,6 +253,197 @@ export function synthesizeGenreReference(genre: GenreId, durationSec = 4.0, samp
 
     const l = Math.tanh((kick + sub + mid + side + air) * 1.18) * 0.85;
     const r = Math.tanh((kick + sub + mid - side + air) * 1.18) * 0.85;
+    left[i] = l;
+    right[i] = r;
+  }
+
+  return { left, right, sampleRate, duration: numSamples / sampleRate };
+}
+
+/**
+ * Synthesizes acoustically distinct test signals for all 5 house genres + Unknown/Hybrid
+ * to rigorously test multi-feature genre classification (BPM, kick/bass, percussion/groove,
+ * spectral/Hijaz modality, vocal/instrument texture, and stereo width).
+ * Supports `bpmOverride` so genre separation can also be verified at identical BPMs.
+ */
+export function synthesizeGenreTestTrack(
+  genre: GenreId,
+  options?: { bpmOverride?: number; durationSec?: number; sampleRate?: number }
+): StereoBuffer {
+  const durationSec = options?.durationSec ?? 6.0;
+  const sampleRate = options?.sampleRate ?? 44100;
+  const numSamples = Math.round(durationSec * sampleRate);
+  const left = new Float32Array(numSamples);
+  const right = new Float32Array(numSamples);
+  const rand = mulberry32(genre.split('').reduce((acc, ch) => acc * 37 + ch.charCodeAt(0), 91));
+
+  const defaultBpm: Record<GenreId, number> = {
+    'deep-house': 122,
+    'afro-house': 120,
+    'arabic-deep-house': 118,
+    'melodic-house': 124,
+    'organic-house': 114,
+    'unknown-hybrid': 92,
+  };
+  const bpm = options?.bpmOverride ?? defaultBpm[genre];
+  const beatDur = 60 / bpm;
+
+  // Deterministic band-limited noise state for shaker / percussive filtering
+  let prevNoise = 0;
+
+  for (let i = 0; i < numSamples; i++) {
+    const t = i / sampleRate;
+    const beatPos = (t % beatDur) / beatDur;
+    const barPos = (t % (beatDur * 4)) / (beatDur * 4);
+    const step16 = Math.floor((t % (beatDur * 4)) / (beatDur * 0.25));
+    const subStepPos = ((t % (beatDur * 0.25)) / (beatDur * 0.25));
+
+    const white = rand() * 2 - 1;
+    const hpNoise = white - prevNoise * 0.88; // bright crisp shaker/hat noise
+    prevNoise = white;
+
+    let l = 0;
+    let r = 0;
+
+    if (genre === 'deep-house') {
+      // Deep House: smooth deep sub (48-55 Hz), warm Am7 chords (220/261.6/329.6/392), steady 4/4 kick, restrained hats, moderate club stereo (~30%)
+      const kickEnv = Math.exp(-beatPos * 10.5);
+      const kick = Math.sin(2 * Math.PI * (46 + 85 * Math.exp(-beatPos * 25)) * (beatPos * beatDur)) * kickEnv * 0.44;
+      const subFreq = step16 % 8 < 4 ? 48.99 : 55.0; // G1 / A1 deep sub
+      const sub = Math.sin(2 * Math.PI * subFreq * t) * 0.44 * (0.65 + 0.35 * Math.sin(Math.PI * ((beatPos + 0.5) % 1)));
+      const chordEnv = 0.4 + 0.4 * Math.exp(-((barPos * 2) % 1) * 4.5);
+      const chordL =
+        (Math.sin(2 * Math.PI * 220 * t) * 0.11 +
+          Math.sin(2 * Math.PI * 261.63 * t) * 0.1 +
+          Math.sin(2 * Math.PI * 329.63 * t) * 0.09 +
+          Math.sin(2 * Math.PI * 392.0 * t) * 0.07) *
+        chordEnv;
+      const chordR =
+        (Math.sin(2 * Math.PI * 220 * t + 0.35) * 0.11 +
+          Math.sin(2 * Math.PI * 261.63 * t - 0.3) * 0.1 +
+          Math.sin(2 * Math.PI * 329.63 * t + 0.45) * 0.09 +
+          Math.sin(2 * Math.PI * 392.0 * t - 0.35) * 0.07) *
+        chordEnv;
+      const hatEnv = step16 % 4 === 2 ? Math.exp(-subStepPos * 12) : 0.03;
+      const hat = hpNoise * hatEnv * 0.09;
+      l = (kick + sub + chordL + hat) * 0.72;
+      r = (kick + sub + chordR + hat * 0.95) * 0.72;
+    } else if (genre === 'afro-house') {
+      // Afro House: punchy 75-110 Hz kick & conga, dense syncopated 16th-note shakers/claves (high percussion & offbeat groove!), D minor pentatonic/chant
+      const kickEnv = Math.exp(-beatPos * 14.0);
+      const kick = Math.sin(2 * Math.PI * (68 + 110 * Math.exp(-beatPos * 32)) * (beatPos * beatDur)) * kickEnv * 0.56;
+      const sub = Math.sin(2 * Math.PI * 58.27 * t) * 0.24 * Math.exp(-((t % (beatDur * 0.5)) / (beatDur * 0.5)) * 4.0);
+      // Syncopated Afro clave / conga pattern (steps 0, 3, 6, 10, 12, 14)
+      const congaSteps = [0, 3, 6, 10, 12, 14];
+      const congaHit = congaSteps.includes(step16) ? Math.exp(-subStepPos * 14) : 0;
+      const congaFreq = step16 % 2 === 0 ? 196 : 261.63;
+      const conga = Math.sin(2 * Math.PI * (congaFreq + 60 * Math.exp(-subStepPos * 25)) * (subStepPos * beatDur * 0.25)) * congaHit * 0.28;
+      // Dense 16th-note offbeat shakers + bright woodblock/rim
+      const shakerAcc = step16 % 2 === 1 ? 1.0 : step16 % 4 === 2 ? 0.85 : 0.32;
+      const shakerEnv = Math.exp(-subStepPos * 10) * shakerAcc;
+      const shakerL = (hpNoise * 0.22 + Math.sin(2 * Math.PI * 3400 * t) * 0.06) * shakerEnv;
+      const shakerR = (hpNoise * 0.19 + Math.sin(2 * Math.PI * 3800 * t + 0.8) * 0.06) * shakerEnv;
+      // D minor rhythmic stab (D4, F4, A4, C5)
+      const stabHit = step16 % 4 === 3 ? Math.exp(-subStepPos * 8) : 0.12;
+      const stab = (Math.sin(2 * Math.PI * 293.66 * t) + Math.sin(2 * Math.PI * 349.23 * t) + Math.sin(2 * Math.PI * 440 * t)) * 0.045 * stabHit;
+      l = (kick + sub + conga * 1.1 + shakerL + stab) * 0.72;
+      r = (kick + sub + conga * 0.85 + shakerR + stab * 0.9) * 0.72;
+    } else if (genre === 'arabic-deep-house') {
+      // Arabic Deep House: E Hijaz (Phrygian Dominant: E, F, G#, A, B, C, D) oud/vocal lead + deep sub + moderate darbuka/shaker + wide stereo (~44%)
+      const kickEnv = Math.exp(-beatPos * 10.5);
+      const kick = Math.sin(2 * Math.PI * (49 + 92 * Math.exp(-beatPos * 26)) * (beatPos * beatDur)) * kickEnv * 0.45;
+      const sub = Math.sin(2 * Math.PI * 41.20 * t) * 0.39 * (0.62 + 0.38 * Math.sin(Math.PI * ((beatPos + 0.5) % 1))); // E1 sub
+      // Explicit E Hijaz melody highlighting E4(329.63), F4(349.23), G#4(415.30), A4(440), B4(493.88), C5(523.25)
+      const hijazNotes = [
+        329.63, 349.23, 415.30, 440.00,
+        415.30, 349.23, 329.63, 493.88,
+        523.25, 415.30, 349.23, 329.63,
+        415.30, 440.00, 349.23, 329.63,
+      ];
+      const noteFreq = hijazNotes[step16 % hijazNotes.length];
+      const noteEnv = Math.exp(-subStepPos * 3.8);
+      // Oud / expressive vocal formant harmonics with slight vibrato & stereo presence
+      const vib = 1 + 0.004 * Math.sin(2 * Math.PI * 5.2 * t);
+      const oudCore =
+        (Math.sin(2 * Math.PI * noteFreq * vib * t) * 0.22 +
+          Math.sin(2 * Math.PI * noteFreq * 2 * vib * t) * 0.11 +
+          Math.sin(2 * Math.PI * noteFreq * 3 * vib * t) * 0.05) *
+        noteEnv;
+      // Sustained Hijaz drone / pad (E3=164.81, F3=174.61, G#3=207.65, B3=246.94) wide stereo
+      const droneL =
+        Math.sin(2 * Math.PI * 164.81 * t) * 0.08 +
+        Math.sin(2 * Math.PI * 207.65 * t) * 0.095 +
+        Math.sin(2 * Math.PI * 349.23 * t) * 0.065;
+      const droneR =
+        Math.sin(2 * Math.PI * 164.81 * t + 0.85) * 0.08 +
+        Math.sin(2 * Math.PI * 207.65 * t - 0.95) * 0.095 +
+        Math.sin(2 * Math.PI * 349.23 * t + 1.05) * 0.065;
+      // Subtle darbuka/shaker pulse
+      const darbukaEnv = step16 % 4 === 2 || step16 % 8 === 7 ? Math.exp(-subStepPos * 14) : 0.06;
+      const darbuka = hpNoise * darbukaEnv * 0.11;
+      l = (kick + sub + oudCore * 1.15 + droneL + darbuka) * 0.72;
+      r = (kick + sub + oudCore * 0.85 + droneR + darbuka * 0.9) * 0.72;
+    } else if (genre === 'melodic-house') {
+      // Melodic House: driving 124 BPM, clean sub + punchy kick, bright high-centroid synth arps + vocal presence (1.5-5 kHz), wide stereo (~44%)
+      const kickEnv = Math.exp(-beatPos * 12.0);
+      const kick = Math.sin(2 * Math.PI * (55 + 100 * Math.exp(-beatPos * 28)) * (beatPos * beatDur)) * kickEnv * 0.46;
+      const sub = Math.sin(2 * Math.PI * 58.27 * t) * 0.30 * (0.55 + 0.45 * Math.sin(Math.PI * ((beatPos + 0.5) % 1)));
+      // Bright harmonic synth arp in F minor (F4, Ab4, C5, Eb5, F5, C6)
+      const arpNotes = [349.23, 415.30, 523.25, 622.25, 698.46, 523.25, 830.61, 1046.5];
+      const arpFreq = arpNotes[step16 % arpNotes.length];
+      const arpEnv = Math.exp(-subStepPos * 6.0);
+      const arpL =
+        (Math.sin(2 * Math.PI * arpFreq * t) * 0.14 +
+          Math.sin(2 * Math.PI * arpFreq * 2 * t) * 0.12 +
+          Math.sin(2 * Math.PI * arpFreq * 3 * t) * 0.075) *
+        arpEnv;
+      const arpR =
+        (Math.sin(2 * Math.PI * arpFreq * 1.003 * t + 0.9) * 0.14 +
+          Math.sin(2 * Math.PI * arpFreq * 2.004 * t - 0.85) * 0.12 +
+          Math.sin(2 * Math.PI * arpFreq * 3 * t + 0.7) * 0.075) *
+        arpEnv;
+      // Expressive vocal-range lead pad (1.2 kHz - 3.6 kHz)
+      const lead =
+        (Math.sin(2 * Math.PI * 1396.9 * t) * 0.09 +
+          Math.sin(2 * Math.PI * 2793.8 * t) * 0.065) *
+        (0.5 + 0.5 * Math.sin(2 * Math.PI * 1.2 * t));
+      const hat = hpNoise * (step16 % 2 === 1 ? Math.exp(-subStepPos * 14) : 0.14) * 0.13;
+      l = (kick + sub + arpL + lead * 1.1 + hat) * 0.7;
+      r = (kick + sub + arpR + lead * 0.82 + hat * 0.95) * 0.7;
+    } else if (genre === 'organic-house') {
+      // Organic House: relaxed 114 BPM, softer kick, warm acoustic low-mid body (260-480 Hz), lower centroid, sparse soft percussion, high DR (~12)
+      const kickEnv = Math.exp(-beatPos * 8.5);
+      const kick = Math.sin(2 * Math.PI * (52 + 65 * Math.exp(-beatPos * 20)) * (beatPos * beatDur)) * kickEnv * 0.36;
+      const sub = Math.sin(2 * Math.PI * 49.0 * t) * 0.18 * (0.4 + 0.6 * Math.exp(-((beatPos + 0.5) % 1) * 3.5));
+      // Warm acoustic guitar / handpan body in G minor (G3=196, Bb3=233.08, D4=293.66, F4=349.23, G4=392)
+      const bodyEnv = 0.25 + 0.75 * Math.exp(-((t % (beatDur * 2)) / (beatDur * 2)) * 5.0);
+      const bodyL =
+        (Math.sin(2 * Math.PI * 293.66 * t) * 0.18 +
+          Math.sin(2 * Math.PI * 349.23 * t) * 0.15 +
+          Math.sin(2 * Math.PI * 392.0 * t) * 0.13 +
+          Math.sin(2 * Math.PI * 587.33 * t) * 0.05) *
+        bodyEnv;
+      const bodyR =
+        (Math.sin(2 * Math.PI * 293.66 * t + 0.55) * 0.18 +
+          Math.sin(2 * Math.PI * 349.23 * t - 0.5) * 0.15 +
+          Math.sin(2 * Math.PI * 392.0 * t + 0.65) * 0.13 +
+          Math.sin(2 * Math.PI * 587.33 * t - 0.55) * 0.05) *
+        bodyEnv;
+      // Very sparse soft brush percussion
+      const brush = hpNoise * (step16 % 8 === 4 ? Math.exp(-subStepPos * 16) : 0.01) * 0.045;
+      l = (kick + sub + bodyL + brush) * 0.72;
+      r = (kick + sub + bodyR + brush) * 0.72;
+    } else {
+      // Unknown / Hybrid: 92 BPM non-house downtempo / ambient texture
+      const slowPulse = Math.exp(-beatPos * 6.0);
+      const drone =
+        Math.sin(2 * Math.PI * 110 * t) * 0.25 +
+        Math.sin(2 * Math.PI * 164.81 * t) * 0.18 +
+        Math.sin(2 * Math.PI * 277.18 * t) * 0.12 * slowPulse;
+      l = drone * 0.65;
+      r = (drone + Math.sin(2 * Math.PI * 330 * t) * 0.08) * 0.65;
+    }
+
     left[i] = l;
     right[i] = r;
   }

@@ -12,16 +12,20 @@ import type {
   DetectedIssue,
   FrequencyBands8Db,
   FrequencyBandsDb,
+  GenreFeatureBreakdown,
   GenreId,
+  GenreScoreDetail,
   ProblemSegment,
   ResonancePeak,
   StereoBuffer,
 } from './types';
 
 const NOTE_NAMES = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'];
-// Krumhansl-Schmuckler tonal hierarchy profiles
+// Krumhansl-Schmuckler tonal hierarchy profiles + Hijaz / Phrygian Dominant modal profile
 const MAJOR_PROFILE = [6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88];
 const MINOR_PROFILE = [6.33, 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17];
+// Hijaz / Phrygian Dominant (1, b2, 3, 4, 5, b6, b7) — signature augmented-2nd interval of Arabic Deep House
+const HIJAZ_PROFILE = [6.50, 5.40, 1.00, 1.15, 5.80, 4.30, 1.10, 5.20, 4.60, 1.15, 3.60, 1.20];
 
 export const GENRE_LABELS: Record<GenreId, string> = {
   'deep-house': 'Deep House',
@@ -29,7 +33,7 @@ export const GENRE_LABELS: Record<GenreId, string> = {
   'arabic-deep-house': 'Arabic Deep House',
   'melodic-house': 'Melodic House',
   'organic-house': 'Organic House',
-  'general-modern': 'Modern Electronic / Pop',
+  'unknown-hybrid': 'Unknown / Hybrid',
 };
 
 function computeBandEnergyDb(
@@ -52,105 +56,331 @@ function computeBandEnergyDb(
   return Number((10 * Math.log10(Math.max(1e-12, avg))).toFixed(2));
 }
 
-function detectBpmAndGroove(mono: Float32Array, sampleRate: number): { bpm: number; grooveScore: number } {
+interface RhythmAndPercussionMetrics {
+  bpm: number;
+  grooveScore: number;
+  kickRegularity: number;
+  percussionDensity: number;
+  offbeatGrooveRatio: number;
+  onsetVarianceRatio: number;
+}
+
+function detectRhythmAndPercussion(
+  mono: Float32Array,
+  lowMono: Float32Array,
+  sampleRate: number
+): RhythmAndPercussionMetrics {
   const frameSize = 1024;
   const hop = 512;
   const numFrames = Math.floor((mono.length - frameSize) / hop);
-  if (numFrames < 24) return { bpm: 120, grooveScore: 70 };
+  if (numFrames < 24) {
+    return {
+      bpm: 0,
+      grooveScore: 0,
+      kickRegularity: 0,
+      percussionDensity: 0,
+      offbeatGrooveRatio: 0,
+      onsetVarianceRatio: 0,
+    };
+  }
 
-  const energy = new Float64Array(numFrames);
+  // Extract high-frequency percussion signal (> 1800 Hz) for Afro/percussion/groove analysis
+  const hpPerc = designBiquad('highpass', sampleRate, 1800, 0.7071, 0);
+  const highMono = applyBiquadCopy(mono, hpPerc);
+
+  const fullEnergy = new Float64Array(numFrames);
+  const lowEnergy = new Float64Array(numFrames);
+  const highEnergy = new Float64Array(numFrames);
+  let meanFullE = 0;
+  let meanHighE = 0;
+
   for (let f = 0; f < numFrames; f++) {
-    let s = 0;
+    let sFull = 0;
+    let sLow = 0;
+    let sHigh = 0;
     const off = f * hop;
     for (let i = 0; i < frameSize; i++) {
-      const v = mono[off + i];
-      s += v * v;
+      const vf = mono[off + i];
+      const vl = lowMono[off + i];
+      const vh = highMono[off + i];
+      sFull += vf * vf;
+      sLow += vl * vl;
+      sHigh += vh * vh;
     }
-    energy[f] = Math.sqrt(s / frameSize);
+    fullEnergy[f] = Math.sqrt(sFull / frameSize);
+    lowEnergy[f] = Math.sqrt(sLow / frameSize);
+    highEnergy[f] = Math.sqrt(sHigh / frameSize);
+    meanFullE += fullEnergy[f];
+    meanHighE += highEnergy[f];
+  }
+  meanFullE /= numFrames;
+  meanHighE /= numFrames;
+
+  // Half-wave rectified onset flux for full, kick (low), and percussion (high)
+  const fullOnset = new Float64Array(numFrames);
+  const lowOnset = new Float64Array(numFrames);
+  const highOnset = new Float64Array(numFrames);
+  let meanFullOnset = 0;
+  let meanLowOnset = 0;
+  let meanHighOnset = 0;
+  let highSpikeFrames = 0;
+
+  for (let f = 1; f < numFrames; f++) {
+    const df = Math.max(0, fullEnergy[f] - fullEnergy[f - 1]);
+    const dl = Math.max(0, lowEnergy[f] - lowEnergy[f - 1]);
+    const dh = Math.max(0, highEnergy[f] - highEnergy[f - 1]);
+    fullOnset[f] = df;
+    lowOnset[f] = dl;
+    highOnset[f] = dh;
+    meanFullOnset += df;
+    meanLowOnset += dl;
+    meanHighOnset += dh;
+  }
+  meanFullOnset /= numFrames;
+  meanLowOnset /= numFrames;
+  meanHighOnset /= numFrames;
+
+  const onsetVarianceRatio = meanFullE > 1e-6 ? meanFullOnset / meanFullE : 0;
+
+  // Steady non-rhythmic signals (e.g., continuous sine wave or drone) have near-zero onset flux
+  if (onsetVarianceRatio < 0.015) {
+    return {
+      bpm: 0,
+      grooveScore: 0,
+      kickRegularity: 0,
+      percussionDensity: 0,
+      offbeatGrooveRatio: 0,
+      onsetVarianceRatio,
+    };
   }
 
-  // Half-wave rectified onset flux
-  const onset = new Float64Array(numFrames);
-  let meanOnset = 0;
-  for (let f = 1; f < numFrames; f++) {
-    const diff = energy[f] - energy[f - 1];
-    onset[f] = diff > 0 ? diff : 0;
-    meanOnset += onset[f];
+  for (let f = 0; f < numFrames; f++) {
+    fullOnset[f] = Math.max(0, fullOnset[f] - meanFullOnset * 0.65);
+    lowOnset[f] = Math.max(0, lowOnset[f] - meanLowOnset * 0.65);
+    if (highOnset[f] > Math.max(meanHighOnset * 1.45, meanFullE * 0.012)) {
+      highSpikeFrames++;
+    }
+    highOnset[f] = Math.max(0, highOnset[f] - meanHighOnset * 0.55);
   }
-  meanOnset /= numFrames;
-  for (let f = 0; f < numFrames; f++) onset[f] = Math.max(0, onset[f] - meanOnset * 0.65);
 
   const fps = sampleRate / hop;
-  const minLag = Math.max(2, Math.floor((60 / 155) * fps));
-  const maxLag = Math.min(numFrames - 2, Math.ceil((60 / 82) * fps));
+  const minLag = Math.max(2, Math.floor((60 / 160) * fps));
+  const maxLag = Math.min(numFrames - 2, Math.ceil((60 / 78) * fps));
 
   let bestLag = Math.round((60 / 120) * fps);
   let bestCorr = 0;
-  let zeroLag = 0;
-  for (let i = 0; i < numFrames; i++) zeroLag += onset[i] * onset[i];
+  let zeroLagFull = 0;
+  let zeroLagLow = 0;
+  for (let i = 0; i < numFrames; i++) {
+    zeroLagFull += fullOnset[i] * fullOnset[i];
+    zeroLagLow += lowOnset[i] * lowOnset[i];
+  }
 
+  const corrCurve = new Float64Array(maxLag + 1);
   for (let lag = minLag; lag <= maxLag; lag++) {
-    let corr = 0;
+    let corrFull = 0;
+    let corrLow = 0;
+    let eFullA = 0;
+    let eFullB = 0;
+    let eLowA = 0;
+    let eLowB = 0;
     const limit = numFrames - lag;
     for (let i = 0; i < limit; i++) {
-      corr += onset[i] * onset[i + lag];
+      const fa = fullOnset[i];
+      const fb = fullOnset[i + lag];
+      corrFull += fa * fb;
+      eFullA += fa * fa;
+      eFullB += fb * fb;
+
+      const la = lowOnset[i];
+      const lb = lowOnset[i + lag];
+      corrLow += la * lb;
+      eLowA += la * la;
+      eLowB += lb * lb;
     }
-    // Slight weighting toward standard dance tempo center (116-128 BPM)
-    const candBpm = (60 * fps) / lag;
-    const prior = candBpm >= 112 && candBpm <= 130 ? 1.08 : 1.0;
-    const weighted = corr * prior;
-    if (weighted > bestCorr) {
-      bestCorr = weighted;
+    // Unbiased normalized correlation (prevents short-lag high-BPM bias)
+    const normFull = eFullA > 1e-10 && eFullB > 1e-10 ? corrFull / Math.sqrt(eFullA * eFullB) : 0;
+    const normLow = eLowA > 1e-10 && eLowB > 1e-10 ? corrLow / Math.sqrt(eLowA * eLowB) : 0;
+    const combined = normFull * 0.5 + normLow * 0.5;
+    corrCurve[lag] = combined;
+    if (combined > bestCorr) {
+      bestCorr = combined;
       bestLag = lag;
     }
   }
 
-  let bpm = (60 * fps) / bestLag;
-  while (bpm < 90) bpm *= 2;
-  while (bpm > 155) bpm /= 2;
+  // Parabolic peak interpolation around bestLag for sub-frame BPM accuracy
+  let refinedLag = bestLag;
+  if (bestLag > minLag && bestLag < maxLag) {
+    const y0 = corrCurve[bestLag - 1];
+    const y1 = corrCurve[bestLag];
+    const y2 = corrCurve[bestLag + 1];
+    const denom = y0 - 2 * y1 + y2;
+    if (Math.abs(denom) > 1e-9) {
+      const delta = clamp(0.5 * (y0 - y2) / denom, -0.5, 0.5);
+      refinedLag = bestLag + delta;
+    }
+  }
 
-  const regularity = zeroLag > 1e-9 ? clamp((bestCorr / zeroLag) * 145, 35, 99) : 70;
+  // Evaluate kick periodicity at bestLag (unbiased)
+  let kickLagCorr = 0;
+  let kickEA = 0;
+  let kickEB = 0;
+  for (let i = 0; i < numFrames - bestLag; i++) {
+    const a = lowOnset[i];
+    const b = lowOnset[i + bestLag];
+    kickLagCorr += a * b;
+    kickEA += a * a;
+    kickEB += b * b;
+  }
+  const kickRegularity =
+    kickEA > 1e-10 && kickEB > 1e-10
+      ? Math.round(clamp((kickLagCorr / Math.sqrt(kickEA * kickEB)) * 125, 0, 100))
+      : 0;
+
+  // Evaluate offbeat / subdivision percussion groove (half-beat & quarter-beat high-band flux)
+  const halfLag = Math.max(2, Math.round(bestLag / 2));
+  const quarterLag = Math.max(1, Math.round(bestLag / 4));
+  let zeroLagHigh = 0;
+  let halfHighCorr = 0;
+  let quarterHighCorr = 0;
+  for (let i = 0; i < numFrames; i++) zeroLagHigh += highOnset[i] * highOnset[i];
+  for (let i = 0; i < numFrames - halfLag; i++) halfHighCorr += highOnset[i] * highOnset[i + halfLag];
+  for (let i = 0; i < numFrames - quarterLag; i++) {
+    quarterHighCorr += highOnset[i] * highOnset[i + quarterLag];
+  }
+  const highSubdivRegularity =
+    zeroLagHigh > 1e-10
+      ? ((halfHighCorr / zeroLagHigh) * 0.55 + (quarterHighCorr / zeroLagHigh) * 0.45)
+      : 0;
+
+  const highToFullRatio = meanFullE > 1e-6 ? meanHighE / meanFullE : 0;
+  const spikeRate = highSpikeFrames / Math.max(1, numFrames);
+  const percussionDensity = Math.round(
+    clamp(spikeRate * 240 + highToFullRatio * 140 + (meanHighOnset / Math.max(1e-6, meanFullE)) * 260, 0, 100)
+  );
+  const offbeatGrooveRatio = Math.round(
+    clamp(highSubdivRegularity * 135 + spikeRate * 110, 0, 100)
+  );
+
+  let bpm = (60 * fps) / refinedLag;
+  while (bpm < 78) bpm *= 2;
+  while (bpm > 160) bpm /= 2;
+
+  const grooveScore = Math.round(clamp(bestCorr * 125, 0, 99));
   return {
     bpm: Math.round(bpm),
-    grooveScore: Math.round(regularity),
+    grooveScore,
+    kickRegularity,
+    percussionDensity,
+    offbeatGrooveRatio,
+    onsetVarianceRatio,
   };
 }
 
-function detectMusicalKey(powerSpec: Float64Array, sampleRate: number, fftSize: number): string {
+interface TonalModalityResult {
+  musicalKey: string;
+  hijazModalIndex: number; // 0..100: affinity for Phrygian Dominant / Hijaz intervals
+  tonalRichness: number; // count of significant active pitch classes (0..12)
+}
+
+function detectMusicalKeyAndModality(
+  powerSpec: Float64Array,
+  sampleRate: number,
+  fftSize: number
+): TonalModalityResult {
   const chroma = new Float64Array(12);
   const binHz = sampleRate / fftSize;
 
   for (let k = 1; k < powerSpec.length; k++) {
     const freq = k * binHz;
-    if (freq < 55 || freq > 2200) continue;
+    if (freq < 55 || freq > 2600) continue;
     const midi = 69 + 12 * Math.log2(freq / 440);
     const pitchClass = ((Math.round(midi) % 12) + 12) % 12;
     chroma[pitchClass] += Math.sqrt(powerSpec[k]);
   }
 
+  let chromaSum = 0;
+  let chromaMax = 0;
+  for (let i = 0; i < 12; i++) {
+    chromaSum += chroma[i];
+    if (chroma[i] > chromaMax) chromaMax = chroma[i];
+  }
+  const normChroma = new Float64Array(12);
+  let tonalRichness = 0;
+  for (let i = 0; i < 12; i++) {
+    normChroma[i] = chromaSum > 1e-9 ? chroma[i] / chromaSum : 0;
+    if (chromaMax > 1e-9 && chroma[i] >= chromaMax * 0.14) tonalRichness++;
+  }
+
+  // Cosine-like Pearson correlation against normalized profile templates
   const correlate = (profile: number[], shift: number) => {
-    let sum = 0;
+    let meanP = 0;
+    for (let i = 0; i < 12; i++) meanP += profile[i];
+    meanP /= 12;
+    const meanC = 1 / 12;
+    let num = 0;
+    let denP = 0;
+    let denC = 0;
     for (let i = 0; i < 12; i++) {
-      sum += chroma[(i + shift) % 12] * profile[i];
+      const dc = normChroma[(i + shift) % 12] - meanC;
+      const dp = profile[i] - meanP;
+      num += dc * dp;
+      denC += dc * dc;
+      denP += dp * dp;
     }
-    return sum;
+    return denC > 1e-12 && denP > 1e-12 ? num / Math.sqrt(denC * denP) : 0;
   };
 
-  let bestScore = -Infinity;
+  let bestDiatonic = -Infinity;
   let bestKey = 'A Minor';
+  let bestHijaz = -Infinity;
+  let bestHijazRoot = 0;
+
   for (let root = 0; root < 12; root++) {
     const maj = correlate(MAJOR_PROFILE, root);
-    if (maj > bestScore) {
-      bestScore = maj;
+    if (maj > bestDiatonic) {
+      bestDiatonic = maj;
       bestKey = `${NOTE_NAMES[root]} Major`;
     }
     const min = correlate(MINOR_PROFILE, root);
-    if (min > bestScore) {
-      bestScore = min;
+    if (min > bestDiatonic) {
+      bestDiatonic = min;
       bestKey = `${NOTE_NAMES[root]} Minor`;
     }
+    const hijaz = correlate(HIJAZ_PROFILE, root);
+    if (hijaz > bestHijaz) {
+      bestHijaz = hijaz;
+      bestHijazRoot = root;
+    }
   }
-  return bestKey;
+
+  // Direct interval test for Hijaz augmented-2nd signature (b2 + major 3rd strong while maj 2nd + min 3rd weak)
+  const b2 = normChroma[(bestHijazRoot + 1) % 12];
+  const maj2 = normChroma[(bestHijazRoot + 2) % 12];
+  const min3 = normChroma[(bestHijazRoot + 3) % 12];
+  const maj3 = normChroma[(bestHijazRoot + 4) % 12];
+  const rootE = normChroma[bestHijazRoot];
+  const augSecondSignature =
+    rootE > 0.08 && b2 > 0.07 && maj3 > 0.07
+      ? clamp(((b2 + maj3) - (maj2 + min3)) * 220, -20, 45)
+      : 0;
+
+  const hijazAdvantage = (bestHijaz - bestDiatonic) * 140;
+  const hijazModalIndex =
+    tonalRichness >= 3
+      ? Math.round(clamp(32 + bestHijaz * 38 + hijazAdvantage + augSecondSignature, 0, 100))
+      : 0;
+
+  if (hijazModalIndex >= 68 && bestHijaz > bestDiatonic + 0.04) {
+    bestKey = `${NOTE_NAMES[bestHijazRoot]} Phrygian Dominant`;
+  }
+
+  return {
+    musicalKey: bestKey,
+    hijazModalIndex,
+    tonalRichness,
+  };
 }
 
 function detectResonances(powerSpec: Float64Array, sampleRate: number, fftSize: number): ResonancePeak[] {
@@ -200,47 +430,354 @@ function detectResonances(powerSpec: Float64Array, sampleRate: number, fftSize: 
   return candidates.sort((a, b) => b.excessDb - a.excessDb).slice(0, 4);
 }
 
-function classifyGenre(
-  bpm: number,
-  bands: FrequencyBandsDb,
-  stereoWidth: number,
-  spectralCentroidHz: number,
-  hint?: GenreId
-): { genre: GenreId; confidence: number } {
-  if (hint && hint !== 'general-modern') {
-    return { genre: hint, confidence: 91 };
-  }
+const HOUSE_CANDIDATES: Exclude<GenreId, 'unknown-hybrid'>[] = [
+  'deep-house',
+  'afro-house',
+  'arabic-deep-house',
+  'melodic-house',
+  'organic-house',
+];
 
-  const scores: Record<GenreId, number> = {
-    'deep-house': 50,
-    'afro-house': 45,
-    'arabic-deep-house': 42,
-    'melodic-house': 46,
-    'organic-house': 40,
-    'general-modern': 44,
+function gaussianAffinity(value: number, center: number, sigma: number): number {
+  const z = (value - center) / Math.max(1e-6, sigma);
+  return Math.exp(-0.5 * z * z);
+}
+
+function computeBandTotalPowerDb(
+  powerSpec: Float64Array,
+  sampleRate: number,
+  fftSize: number,
+  fLow: number,
+  fHigh: number
+): number {
+  const binHz = sampleRate / fftSize;
+  const i0 = Math.max(1, Math.floor(fLow / binHz));
+  const i1 = Math.min(powerSpec.length - 1, Math.ceil(fHigh / binHz));
+  let sum = 0;
+  for (let k = i0; k <= i1; k++) sum += powerSpec[k];
+  return 10 * Math.log10(Math.max(1e-12, sum));
+}
+
+function computePowerWeightedCentroidHz(
+  powerSpec: Float64Array,
+  sampleRate: number,
+  fftSize: number
+): number {
+  const binHz = sampleRate / fftSize;
+  let num = 0;
+  let den = 0;
+  for (let k = 1; k < powerSpec.length; k++) {
+    const f = k * binHz;
+    if (f < 20 || f > 18000) continue;
+    const p = powerSpec[k];
+    num += f * p;
+    den += p;
+  }
+  return den > 1e-12 ? Math.round(num / den) : 0;
+}
+
+interface MultiFeatureGenreInput {
+  bpm: number;
+  grooveScore: number;
+  kickRegularity: number;
+  percussionDensity: number;
+  offbeatGrooveRatio: number;
+  powerSpec: Float64Array;
+  sampleRate: number;
+  fftSize: number;
+  stereoWidth: number;
+  phaseCorrelation: number;
+  dynamicRangeDr: number;
+  transientPunchScore: number;
+  vocalPresence: number;
+  vocalDetected: boolean;
+  hijazModalIndex: number;
+  tonalRichness: number;
+  hint?: GenreId;
+}
+
+interface GenreClassificationOutput {
+  genre: GenreId;
+  confidence: number;
+  genreScores: GenreScoreDetail[];
+  genreEvidence: string;
+  genreFeatures: GenreFeatureBreakdown;
+}
+
+/**
+ * 6-Dimension Multi-Feature Genre Classifier (Never BPM-Only):
+ * 1. BPM & Rhythmic Structure (max 18 pts)
+ * 2. Kick & Bass Character (max 18 pts)
+ * 3. Percussion & Groove Density (max 20 pts)
+ * 4. Spectral & Tonal / Modal-Maqam Features (max 24 pts)
+ * 5. Vocal & Instrument Features (max 12 pts)
+ * 6. Stereo Character (max 8 pts)
+ * Uses total band-sum power ratios & power-weighted centroid so acoustic traits remain
+ * physically accurate across FFT bin widths. Returns `unknown-hybrid` when evidence is weak or ambiguous.
+ */
+function classifyGenreMultiFeature(input: MultiFeatureGenreInput): GenreClassificationOutput {
+  const {
+    bpm,
+    grooveScore,
+    kickRegularity,
+    percussionDensity,
+    offbeatGrooveRatio,
+    powerSpec,
+    sampleRate,
+    fftSize,
+    stereoWidth,
+    dynamicRangeDr,
+    transientPunchScore,
+    vocalPresence,
+    vocalDetected,
+    hijazModalIndex,
+    tonalRichness,
+    hint,
+  } = input;
+
+  // Physically true band-sum power (dB) — independent of FFT bin count per octave!
+  const subP = computeBandTotalPowerDb(powerSpec, sampleRate, fftSize, 20, 65);
+  const kickP = computeBandTotalPowerDb(powerSpec, sampleRate, fftSize, 65, 130);
+  const lowMidP = computeBandTotalPowerDb(powerSpec, sampleRate, fftSize, 220, 520);
+  const midP = computeBandTotalPowerDb(powerSpec, sampleRate, fftSize, 520, 2000);
+  const upperMidP = computeBandTotalPowerDb(powerSpec, sampleRate, fftSize, 2000, 6000);
+  const highP = computeBandTotalPowerDb(powerSpec, sampleRate, fftSize, 6000, 16000);
+  const powerCentroidHz = computePowerWeightedCentroidHz(powerSpec, sampleRate, fftSize);
+
+  const subToMid = subP - midP;
+  const kickToSub = kickP - subP;
+  const lowMidToMid = lowMidP - midP;
+  const upperMidToMid = upperMidP - midP;
+  const highToLow = highP - subP;
+  const midToLow = midP - Math.max(subP, kickP);
+
+  const rawScores: Record<Exclude<GenreId, 'unknown-hybrid'>, number> = {
+    'deep-house': 0,
+    'afro-house': 0,
+    'arabic-deep-house': 0,
+    'melodic-house': 0,
+    'organic-house': 0,
   };
 
-  if (bpm >= 119 && bpm <= 124) scores['deep-house'] += 24;
-  if (bpm >= 117 && bpm <= 122) scores['afro-house'] += 20;
-  if (bpm >= 114 && bpm <= 120) scores['arabic-deep-house'] += 22;
-  if (bpm >= 122 && bpm <= 128) scores['melodic-house'] += 24;
-  if (bpm >= 112 && bpm <= 120) scores['organic-house'] += 18;
+  // --- 1. BPM & Rhythmic Structure (Max 18 pts — intentionally capped so BPM alone can never win) ---
+  const rhythmGate = clamp((grooveScore * 0.55 + kickRegularity * 0.45) / 68, 0, 1);
+  rawScores['deep-house'] += 18 * gaussianAffinity(bpm, 122, 4.2) * (0.35 + 0.65 * rhythmGate);
+  rawScores['afro-house'] += 18 * gaussianAffinity(bpm, 120, 4.0) * (0.35 + 0.65 * rhythmGate);
+  rawScores['arabic-deep-house'] += 18 * gaussianAffinity(bpm, 118, 4.2) * (0.35 + 0.65 * rhythmGate);
+  rawScores['melodic-house'] += 18 * gaussianAffinity(bpm, 124, 4.2) * (0.35 + 0.65 * rhythmGate);
+  rawScores['organic-house'] += 18 * gaussianAffinity(bpm, 114, 4.5) * (0.35 + 0.65 * rhythmGate);
 
-  if (bands.sub - bands.mid > 8) scores['deep-house'] += 16;
-  if (bands.high > -48 && bands.upperMid > -46) scores['afro-house'] += 18;
-  if (bands.mid > -45 && stereoWidth > 45) scores['arabic-deep-house'] += 18;
-  if (spectralCentroidHz > 1450) scores['melodic-house'] += 15;
-  if (spectralCentroidHz < 1100 && bands.lowMid > -44) scores['organic-house'] += 14;
+  // --- 2. Kick & Bass Character (Max 18 pts) ---
+  // Deep House: dominant warm sub-bass relative to mid & low-end weight
+  rawScores['deep-house'] +=
+    11 * gaussianAffinity(subToMid, 24.0, 12.0) +
+    7 * gaussianAffinity(kickToSub, -2.0, 5.5);
+  // Afro House: punchier kick/low-bass (65-130 Hz) vs sub + strong transient punch
+  rawScores['afro-house'] +=
+    9 * gaussianAffinity(kickToSub, 2.5, 4.8) +
+    9 * gaussianAffinity(transientPunchScore, 84, 18);
+  // Arabic Deep House: deep sub foundation supporting expressive modal mid
+  rawScores['arabic-deep-house'] +=
+    10 * gaussianAffinity(subToMid, 12.0, 9.0) +
+    8 * gaussianAffinity(kickToSub, -6.5, 6.0);
+  // Melodic House: balanced clean sub + crisp punchy kick without sub-heavy mud
+  rawScores['melodic-house'] +=
+    10 * gaussianAffinity(subToMid, 6.5, 7.5) +
+    8 * gaussianAffinity(kickToSub, 0.0, 5.0);
+  // Organic House: gentler sub/kick weight & open natural DR
+  rawScores['organic-house'] +=
+    9 * gaussianAffinity(subToMid, 9.0, 9.0) +
+    9 * gaussianAffinity(dynamicRangeDr, 13.0, 3.2);
 
-  let best: GenreId = 'deep-house';
-  let bestVal = -Infinity;
-  for (const [k, v] of Object.entries(scores) as [GenreId, number][]) {
-    if (v > bestVal) {
-      bestVal = v;
-      best = k;
-    }
+  // --- 3. Percussion & Groove (Max 20 pts) ---
+  // Afro House stands out sharply on dense percussion & high-frequency offbeat groove
+  rawScores['afro-house'] +=
+    12 * gaussianAffinity(percussionDensity, 82, 22) +
+    8 * gaussianAffinity(offbeatGrooveRatio, 88, 22);
+  // Deep House: steady 4/4 groove with restrained crisp hats (low-to-moderate percussion density)
+  rawScores['deep-house'] +=
+    12 * gaussianAffinity(percussionDensity, 22, 18) +
+    8 * gaussianAffinity(offbeatGrooveRatio, 24, 20);
+  // Arabic Deep House: moderate darbuka/shaker texture (above Deep/Organic, below Afro)
+  rawScores['arabic-deep-house'] +=
+    11 * gaussianAffinity(percussionDensity, 44, 20) +
+    9 * gaussianAffinity(offbeatGrooveRatio, 75, 25);
+  // Melodic House: energetic driving 16th hats + rhythmic clarity
+  rawScores['melodic-house'] +=
+    11 * gaussianAffinity(percussionDensity, 58, 20) +
+    9 * gaussianAffinity(offbeatGrooveRatio, 82, 24);
+  // Organic House: sparse, soft percussion & low offbeat density
+  rawScores['organic-house'] +=
+    12 * gaussianAffinity(percussionDensity, 14, 16) +
+    8 * gaussianAffinity(offbeatGrooveRatio, 16, 18);
+
+  // --- 4. Spectral & Tonal / Modal-Maqam Features (Max 24 pts) ---
+  // Arabic Deep House: Hijaz / Phrygian Dominant modal scale is the strongest acoustic separator vs Deep & Afro House!
+  const hijazFactor = clamp((hijazModalIndex - 38) / 36, 0, 1);
+  const nonHijazFactor = 1 - hijazFactor * 0.92;
+  rawScores['arabic-deep-house'] +=
+    18 * hijazFactor +
+    6 * gaussianAffinity(powerCentroidHz, 450, 380);
+  // Deep House: warm low-mid chords, non-Hijaz, warm low centroid
+  rawScores['deep-house'] +=
+    9 * nonHijazFactor +
+    8 * gaussianAffinity(lowMidToMid, 12.0, 8.5) +
+    7 * gaussianAffinity(powerCentroidHz, 260, 260);
+  // Afro House: brighter percussive high spectrum & high centroid, non-Hijaz
+  rawScores['afro-house'] +=
+    8 * nonHijazFactor +
+    9 * gaussianAffinity(highToLow, -10.0, 9.0) +
+    7 * gaussianAffinity(powerCentroidHz, 1250, 750);
+  // Melodic House: prominent harmonic mid/upper-mid synth lead (low-mid lean, richer mid/upper-mid!), non-Hijaz
+  rawScores['melodic-house'] +=
+    8 * nonHijazFactor +
+    9 * gaussianAffinity(lowMidToMid, -2.5, 6.5) +
+    7 * gaussianAffinity(upperMidToMid, -3.5, 6.5);
+  // Organic House: very warm acoustic low-mid body, dark gentle highs, non-Hijaz
+  rawScores['organic-house'] +=
+    8 * nonHijazFactor +
+    9 * gaussianAffinity(lowMidToMid, 11.5, 6.5) +
+    7 * gaussianAffinity(highToLow, -36.0, 12.0);
+
+  // --- 5. Vocal & Instrument Features (Max 12 pts) ---
+  // Arabic Deep House: expressive mid/oud/vocal melodic presence + Hijaz modality
+  rawScores['arabic-deep-house'] +=
+    6 * gaussianAffinity(midToLow, -12.0, 9.0) +
+    6 * (hijazModalIndex >= 55 ? 1 : vocalDetected ? 0.65 : 0.2);
+  // Melodic House: strongest melodic/vocal mid presence relative to low end
+  rawScores['melodic-house'] +=
+    7 * gaussianAffinity(midToLow, -6.5, 6.5) +
+    5 * (vocalDetected || midToLow > -11 ? 1 : 0.4);
+  // Deep House: warm chordal foundation with smooth low-mid support & lower transient harshness
+  rawScores['deep-house'] +=
+    6 * gaussianAffinity(transientPunchScore, 50, 16) +
+    6 * gaussianAffinity(highToLow, -24.0, 10.0);
+  // Afro House: percussive upper-mid energy & strong rhythm attacks
+  rawScores['afro-house'] +=
+    6 * gaussianAffinity(upperMidToMid, 1.5, 6.0) +
+    6 * gaussianAffinity(percussionDensity, 78, 22);
+  // Organic House: warm acoustic midrange instruments & smooth upper-mid roll-off
+  rawScores['organic-house'] +=
+    6 * gaussianAffinity(upperMidToMid, -24.0, 11.0) +
+    6 * gaussianAffinity(powerCentroidHz, 320, 260);
+
+  // --- 6. Stereo Character (Max 8 pts) ---
+  rawScores['deep-house'] += 8 * gaussianAffinity(stereoWidth, 18, 16);
+  rawScores['afro-house'] += 8 * gaussianAffinity(stereoWidth, 22, 16);
+  rawScores['arabic-deep-house'] += 8 * gaussianAffinity(stereoWidth, 34, 16);
+  rawScores['melodic-house'] += 8 * gaussianAffinity(stereoWidth, 32, 16);
+  rawScores['organic-house'] += 8 * gaussianAffinity(stereoWidth, 34, 16);
+
+  // Softmax calibration (temperature = 6.5) so probabilities strictly reflect relative feature scores
+  const temp = 6.5;
+  const maxRaw = Math.max(...HOUSE_CANDIDATES.map((g) => rawScores[g]));
+  const expVals = HOUSE_CANDIDATES.map((g) => Math.exp((rawScores[g] - maxRaw) / temp));
+  const expSum = expVals.reduce((acc, v) => acc + v, 0);
+
+  const genreScores: GenreScoreDetail[] = HOUSE_CANDIDATES.map((g, idx) => ({
+    genre: g,
+    label: GENRE_LABELS[g],
+    score: Number(clamp(rawScores[g], 0, 100).toFixed(1)),
+    probabilityPct: Math.round((expVals[idx] / Math.max(1e-9, expSum)) * 100),
+  })).sort((a, b) => b.score - a.score);
+
+  const top1 = genreScores[0];
+  const top2 = genreScores[1];
+  const margin = Number((top1.score - top2.score).toFixed(1));
+
+  // Build readable 6-dimension feature breakdown
+  const kickBassCharacter =
+    subToMid > 15 && kickToSub < 0.5
+      ? `Derin Sub Ağırlıklı (Sub/Mid +${subToMid.toFixed(1)} dB)`
+      : kickToSub >= 0.5
+        ? `Sıkı Kick-Bas Vuruşu (Kick/Sub +${kickToSub.toFixed(1)} dB)`
+        : `Dengeli Alt Frekans (Sub/Mid ${subToMid >= 0 ? '+' : ''}${subToMid.toFixed(1)} dB)`;
+  const vocalInstrumentCue =
+    hijazModalIndex >= 58
+      ? `Makamsal / Etnik Orta Bant (Hijaz İndeksi ${hijazModalIndex}/100 · Vokal %${vocalPresence})`
+      : vocalDetected || midToLow > -11
+        ? `Melodik / Vokal Orta Bant Belirgin (Mid/Low ${midToLow.toFixed(1)} dB)`
+        : `Enstrümantal / Ritim Odaklı (Vokal %${vocalPresence})`;
+  const stereoCharacter =
+    stereoWidth >= 34
+      ? `Geniş Atmosferik Stereo (%${stereoWidth.toFixed(0)})`
+      : stereoWidth >= 16
+        ? `Dengeli Kulüp Stereo (%${stereoWidth.toFixed(0)})`
+        : `Dar / Mono Merkezli (%${stereoWidth.toFixed(0)})`;
+
+  const genreFeatures: GenreFeatureBreakdown = {
+    bpmRhythmScore: Math.round(rhythmGate * 100),
+    kickBassCharacter,
+    percussionDensity,
+    offbeatGrooveRatio,
+    hijazModalIndex,
+    vocalInstrumentCue,
+    stereoCharacter,
+  };
+
+  // Manual override if explicitly supplied (still preserves real multi-feature scores & grounded confidence!)
+  if (hint && hint !== 'unknown-hybrid') {
+    const hintedRow = genreScores.find((s) => s.genre === hint);
+    return {
+      genre: hint,
+      confidence: hintedRow ? Math.round(clamp(hintedRow.score, 20, 95)) : 50,
+      genreScores,
+      genreEvidence: `Manuel tür profili seçildi (${GENRE_LABELS[hint]}) · Akustik eşleşme puanı: ${hintedRow?.score.toFixed(1) ?? '—'}/100`,
+      genreFeatures,
+    };
   }
-  return { genre: best, confidence: clamp(Math.round(bestVal), 68, 96) };
+
+  // Strict evidence & ambiguity gates -> return Unknown / Hybrid rather than guessing!
+  const nonRhythmicOrSingleTone =
+    (grooveScore < 22 && kickRegularity < 20) || tonalRichness < 2;
+  const tempoOutOfHouseRange = bpm < 102 || bpm > 135;
+  const weakEvidence = top1.score < 54;
+  const ambiguousHybrid = margin < 4.5 && top1.score < 76;
+
+  if (nonRhythmicOrSingleTone || tempoOutOfHouseRange || weakEvidence || ambiguousHybrid) {
+    const reasonParts: string[] = [];
+    if (nonRhythmicOrSingleTone) reasonParts.push('belirgin house ritim/harmonik yapı tespit edilmedi');
+    else if (tempoOutOfHouseRange) reasonParts.push(`${bpm} BPM standart house aralığı (102–135 BPM) dışında`);
+    else if (weakEvidence) reasonParts.push(`en yüksek akustik skor (${top1.score.toFixed(1)}/100) kesin eşik altında`);
+    else if (ambiguousHybrid) {
+      reasonParts.push(
+        `${top1.label} (${top1.score.toFixed(1)}) ile ${top2.label} (${top2.score.toFixed(1)}) arası fark yetersiz (${margin.toFixed(1)} puan)`
+      );
+    }
+
+    const uncertainConfidence = nonRhythmicOrSingleTone
+      ? Math.round(clamp(top1.score * 0.3, 8, 28))
+      : Math.round(clamp(top1.score * 0.55 - (ambiguousHybrid ? 8 : 0), 18, 48));
+
+    return {
+      genre: 'unknown-hybrid',
+      confidence: uncertainConfidence,
+      genreScores,
+      genreEvidence: `Unknown / Hybrid: ${reasonParts.join('; ')}`,
+      genreFeatures,
+    };
+  }
+
+  // Grounded confidence directly computed from feature score, calibrated probability, and top-2 margin
+  const groundedConfidence = Math.round(
+    clamp(top1.score * 0.54 + top1.probabilityPct * 0.32 + clamp(margin * 1.4, 0, 18), 42, 95)
+  );
+
+  const evidenceSummary = [
+    `${bpm} BPM (Groove ${grooveScore}/100)`,
+    kickBassCharacter,
+    `Perküsyon ${percussionDensity}/100`,
+    hijazModalIndex >= 55 ? `Hijaz/Makamsal ${hijazModalIndex}/100` : `Güç Centroid ${powerCentroidHz} Hz`,
+    `Skor ${top1.score.toFixed(1)} vs ${top2.label} ${top2.score.toFixed(1)} (+${margin.toFixed(1)})`,
+  ].join(' · ');
+
+  return {
+    genre: top1.genre,
+    confidence: groundedConfidence,
+    genreScores,
+    genreEvidence: evidenceSummary,
+    genreFeatures,
+  };
 }
 
 /**
@@ -300,14 +837,16 @@ export function analyzeAudioBuffer(
   const denom = Math.sqrt(sumSqL * sumSqR);
   const phaseCorrelation = denom > 1e-12 ? Number(clamp(sumLR / denom, -1, 1).toFixed(3)) : 1;
 
-  // Low-frequency (<140 Hz) phase correlation for club/mono bass safety
+  // Low-frequency (<140 Hz) phase correlation for club/mono bass safety & kick rhythm tracking
   const lp140 = designBiquad('lowpass', buf.sampleRate, 140, 0.7071, 0);
   const lowL = applyBiquadCopy(buf.left, lp140);
   const lowR = applyBiquadCopy(buf.right, lp140);
+  const lowMono = new Float32Array(n);
   let lowSqL = 0;
   let lowSqR = 0;
   let lowLR = 0;
   for (let i = 0; i < n; i++) {
+    lowMono[i] = 0.5 * (lowL[i] + lowR[i]);
     lowSqL += lowL[i] * lowL[i];
     lowSqR += lowR[i] * lowR[i];
     lowLR += lowL[i] * lowR[i];
@@ -494,22 +1033,45 @@ export function analyzeAudioBuffer(
   if (bands.high > -62) instruments.push('Hi-Hats & Percussion');
   if (instruments.length === 0) instruments.push('Full-Range Stereo Mix');
 
-  const { bpm, grooveScore } = detectBpmAndGroove(mono, buf.sampleRate);
-  const musicalKey = detectMusicalKey(powerSpec, buf.sampleRate, fftSize);
+  const rhythm = detectRhythmAndPercussion(mono, lowMono, buf.sampleRate);
+  const { bpm, grooveScore } = rhythm;
+  const modality = detectMusicalKeyAndModality(powerSpec, buf.sampleRate, fftSize);
+  const musicalKey = modality.musicalKey;
   const resonances = detectResonances(powerSpec, buf.sampleRate, fftSize);
+
+  if (modality.hijazModalIndex >= 62 && !instruments.includes('Ethnic / Oud / Makam Lead')) {
+    instruments.push('Ethnic / Oud / Makam Lead');
+  }
+  if (rhythm.percussionDensity >= 55 && !instruments.includes('Afro Percussion / Shakers')) {
+    instruments.push('Afro Percussion / Shakers');
+  }
 
   const clippingRatioPct = Number(((clippedSamples / Math.max(1, n)) * 100).toFixed(3));
   const distortionEstimatePct = Number(
     clamp(clippingRatioPct * 18 + (truePeakDbtp > -0.1 ? (truePeakDbtp + 0.1) * 4.5 : 0) + (crestFactorDb < 6 ? 2.8 : 0.4), 0.1, 24).toFixed(2)
   );
 
-  const { genre, confidence: genreConfidence } = classifyGenre(
+  const genreDecision = classifyGenreMultiFeature({
     bpm,
-    bands,
+    grooveScore,
+    kickRegularity: rhythm.kickRegularity,
+    percussionDensity: rhythm.percussionDensity,
+    offbeatGrooveRatio: rhythm.offbeatGrooveRatio,
+    powerSpec,
+    sampleRate: buf.sampleRate,
+    fftSize,
     stereoWidth,
-    spectralCentroidHz,
-    options?.genreHint
-  );
+    phaseCorrelation,
+    dynamicRangeDr,
+    transientPunchScore,
+    vocalPresence,
+    vocalDetected,
+    hijazModalIndex: modality.hijazModalIndex,
+    tonalRichness: modality.tonalRichness,
+    hint: options?.genreHint,
+  });
+  const genre = genreDecision.genre;
+  const genreConfidence = genreDecision.confidence;
 
   // Generate actionable issues list
   const issues: DetectedIssue[] = [];
@@ -520,7 +1082,7 @@ export function analyzeAudioBuffer(
       severity: 'critical',
       title: 'Dijital Clipping / True Peak Aşımı',
       measurement: `${clippedSamples} clipped sample · ${truePeakDbtp.toFixed(2)} dBTP`,
-      recommendedAction: 'De-Clip onarımı ve -1.0 dBTP lookahead limiter uygula',
+      recommendedAction: 'De-Clip onarımı ve -1.2 dBTP lookahead limiter uygula',
     });
   }
   if (phaseCorrelation < 0.45) {
@@ -600,6 +1162,9 @@ export function analyzeAudioBuffer(
     genre,
     genreLabel: GENRE_LABELS[genre],
     genreConfidence,
+    genreScores: genreDecision.genreScores,
+    genreEvidence: genreDecision.genreEvidence,
+    genreFeatures: genreDecision.genreFeatures,
     bpm,
     musicalKey,
     vocalPresence,

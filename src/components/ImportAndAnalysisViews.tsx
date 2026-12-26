@@ -7,6 +7,7 @@ import { SpectrumCanvas } from './WaveformSpectrumCanvas';
 interface AudioImportViewProps {
   fileName: string | null;
   sourceFormat: string;
+  sourceOrigin: 'user' | 'synthetic';
   sourceSha256: string | null;
   sourceBuffer: StereoBuffer | null;
   stems: StemTrack[];
@@ -20,6 +21,7 @@ interface AudioImportViewProps {
 export const AudioImportView: React.FC<AudioImportViewProps> = ({
   fileName,
   sourceFormat,
+  sourceOrigin,
   sourceSha256,
   sourceBuffer,
   stems,
@@ -81,7 +83,9 @@ export const AudioImportView: React.FC<AudioImportViewProps> = ({
         >
           <FileAudio className="w-8 h-8 text-[#F59E0B] mx-auto mb-3" />
           <p className="text-sm font-medium text-[#E6EAF2]">
-            {fileName ? `Aktif Kaynak: ${fileName}` : 'Ses dosyanızı buraya sürükleyin (WAV / MP3 / FLAC)'}
+            {fileName
+              ? `Aktif Kaynak (${sourceOrigin === 'user' ? 'Kullanıcı Dosyası' : 'Sentetik Test Sinyali'}): ${fileName}`
+              : 'Ses dosyanızı buraya sürükleyin (WAV / MP3 / FLAC)'}
           </p>
           {sourceBuffer ? (
             <div className="mt-2 text-xs text-[#8B97AD] font-mono-tabular space-y-1">
@@ -98,11 +102,14 @@ export const AudioImportView: React.FC<AudioImportViewProps> = ({
           )}
         </div>
 
-        {/* Studio Demo Selector */}
+        {/* Synthetic Test Selector */}
         <div className="mt-6">
-          <h2 className="text-sm font-semibold text-[#F8FAFC] mb-3">
-            Hazır Mühendislik Test Parçaları (Gerçek Akustik Sorunlu Sentezler)
+          <h2 className="text-sm font-semibold text-[#F8FAFC] mb-1">
+            Sentetik Test Parçaları (Yalnızca Test Amaçlı)
           </h2>
+          <p className="text-xs text-[#8B97AD] mb-3">
+            Bu sentetik sinyaller yalnızca DSP onarım ve tür sınıflandırma doğrulaması içindir; kendi müziğinizi yüklediğinizde analiz ve mastering doğrudan dosyanız üzerinden çalışır.
+          </p>
           <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
             {DEMO_TRACK_PRESETS.map((preset) => (
               <button
@@ -290,6 +297,78 @@ export const AnalysisView: React.FC<AnalysisViewProps> = ({ before, after }) => 
           </div>
         </div>
         <SpectrumCanvas before={before} after={after} heightClass="h-52" />
+      </section>
+
+      {/* Multi-Feature Automatic Genre Classification Evidence */}
+      <section className="bg-[#131720] border border-[#262D3D] rounded-lg p-6 space-y-4">
+        <div className="flex flex-wrap items-baseline justify-between gap-2 pb-3 border-b border-[#202736]">
+          <div>
+            <h2 className="text-sm font-semibold text-[#F8FAFC]">
+              Çok Özellikli Otomatik Tür Tespiti (6 Boyutlu Akustik Sınıflandırma)
+            </h2>
+            <p className="text-xs text-[#8B97AD] mt-1">{before.genreEvidence}</p>
+          </div>
+          <div className="font-mono-tabular text-sm font-semibold text-[#F59E0B] whitespace-nowrap">
+            {before.genreLabel} · Güven %{before.genreConfidence}
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3 text-xs">
+          <div className="bg-[#0E1118] border border-[#222938] rounded-md p-3">
+            <div className="text-[#8B97AD]">1. BPM &amp; Ritmik Yapı</div>
+            <div className="font-mono-tabular text-[#F8FAFC] mt-1">
+              {before.bpm} BPM · Ritim Skoru {before.genreFeatures.bpmRhythmScore}/100
+            </div>
+          </div>
+          <div className="bg-[#0E1118] border border-[#222938] rounded-md p-3">
+            <div className="text-[#8B97AD]">2. Kick &amp; Bass Karakteri</div>
+            <div className="text-[#F8FAFC] mt-1">{before.genreFeatures.kickBassCharacter}</div>
+          </div>
+          <div className="bg-[#0E1118] border border-[#222938] rounded-md p-3">
+            <div className="text-[#8B97AD]">3. Perküsyon &amp; Groove</div>
+            <div className="font-mono-tabular text-[#F8FAFC] mt-1">
+              Yoğunluk {before.genreFeatures.percussionDensity}/100 · Offbeat {before.genreFeatures.offbeatGrooveRatio}/100
+            </div>
+          </div>
+          <div className="bg-[#0E1118] border border-[#222938] rounded-md p-3">
+            <div className="text-[#8B97AD]">4. Spektral &amp; Makamsal (Hijaz)</div>
+            <div className="font-mono-tabular text-[#F8FAFC] mt-1">
+              Hijaz İndeksi {before.genreFeatures.hijazModalIndex}/100 · Centroid {before.spectralCentroidHz} Hz
+            </div>
+          </div>
+          <div className="bg-[#0E1118] border border-[#222938] rounded-md p-3">
+            <div className="text-[#8B97AD]">5. Vokal &amp; Enstrüman</div>
+            <div className="text-[#F8FAFC] mt-1">{before.genreFeatures.vocalInstrumentCue}</div>
+          </div>
+          <div className="bg-[#0E1118] border border-[#222938] rounded-md p-3">
+            <div className="text-[#8B97AD]">6. Stereo Karakteri</div>
+            <div className="text-[#F8FAFC] mt-1">{before.genreFeatures.stereoCharacter}</div>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-5 gap-2 pt-1">
+          {before.genreScores.map((item) => {
+            const isWinner = before.genre === item.genre;
+            return (
+              <div
+                key={item.genre}
+                className={`rounded-md border px-3 py-2 text-xs ${
+                  isWinner
+                    ? 'bg-[#1A2130] border-[#F59E0B]'
+                    : 'bg-[#0E1118] border-[#222938]'
+                }`}
+              >
+                <div className="font-medium text-[#F8FAFC] truncate">{item.label}</div>
+                <div className="font-mono-tabular text-[11px] text-[#94A3B8] mt-1 flex items-center justify-between">
+                  <span>{item.score.toFixed(1)} / 100</span>
+                  <span className={isWinner ? 'text-[#F59E0B] font-semibold' : 'text-[#8B97AD]'}>
+                    %{item.probabilityPct}
+                  </span>
+                </div>
+              </div>
+            );
+          })}
+        </div>
       </section>
 
       {/* Detected Issues & Targeted Deep Scan Segments */}

@@ -7,6 +7,11 @@ import {
   measureLufsAndLra,
   measureTruePeakDbtp,
 } from './fft';
+import {
+  getMasteringProfile,
+  MASTERING_QUALITY_POLICY,
+  UNIFIED_MASTERING_PROFILES,
+} from './masteringProfiles';
 import { captureModuleMetrics, runModuleWithSelectiveRollback } from './moduleGuard';
 import { monoMakerBelowHz } from './repairEngine';
 import type {
@@ -20,98 +25,8 @@ import type {
   StereoBuffer,
 } from './types';
 
-export const MASTERING_PROFILES: Record<GenreId, MasteringProfile> = {
-  'deep-house': {
-    id: 'deep-house',
-    name: 'Deep House Reference Master',
-    targetLufs: -13.8,
-    ceilingDbtp: -1.2,
-    subWeightDb: 0.5,
-    bassPunchDb: 0.3,
-    lowMidCleanDb: -0.3,
-    presenceDb: 0.2,
-    airShelfDb: 0.2,
-    stereoWidthTarget: 36,
-    harmonicDrive: 0.08,
-    glueRatio: 1.25,
-    characterNote: 'Yaklaşık -14 LUFS hedefli, dinamik aralığı ve sıcak sub bası koruyan, -1.2 dBTP güvenli tavanlı master.',
-  },
-  'afro-house': {
-    id: 'afro-house',
-    name: 'Afro House Dynamic Master',
-    targetLufs: -13.8,
-    ceilingDbtp: -1.2,
-    subWeightDb: 0.4,
-    bassPunchDb: 0.4,
-    lowMidCleanDb: -0.3,
-    presenceDb: 0.2,
-    airShelfDb: 0.2,
-    stereoWidthTarget: 38,
-    harmonicDrive: 0.08,
-    glueRatio: 1.25,
-    characterNote: 'Perküsyon transientlerini ve doğal DR değerini koruyan, -13.8 LUFS / -1.2 dBTP hedefli master.',
-  },
-  'arabic-deep-house': {
-    id: 'arabic-deep-house',
-    name: 'Arabic Deep House Ethno Master',
-    targetLufs: -14.0,
-    ceilingDbtp: -1.2,
-    subWeightDb: 0.5,
-    bassPunchDb: 0.3,
-    lowMidCleanDb: -0.2,
-    presenceDb: 0.3,
-    airShelfDb: 0.2,
-    stereoWidthTarget: 38,
-    harmonicDrive: 0.08,
-    glueRatio: 1.2,
-    characterNote: 'Ud, ney ve etnik vokal dinamiklerini ezmeden -14.0 LUFS / -1.2 dBTP dengesinde koruyan master.',
-  },
-  'melodic-house': {
-    id: 'melodic-house',
-    name: 'Melodic House Transparent Master',
-    targetLufs: -13.6,
-    ceilingDbtp: -1.2,
-    subWeightDb: 0.4,
-    bassPunchDb: 0.3,
-    lowMidCleanDb: -0.3,
-    presenceDb: 0.2,
-    airShelfDb: 0.3,
-    stereoWidthTarget: 42,
-    harmonicDrive: 0.08,
-    glueRatio: 1.25,
-    characterNote: 'Doğal vokal, synth ve dinamik canlılığı koruyan, -13.6 LUFS / -1.2 dBTP şeffaf modern master.',
-  },
-  'organic-house': {
-    id: 'organic-house',
-    name: 'Organic House Warm Master',
-    targetLufs: -14.4,
-    ceilingDbtp: -1.2,
-    subWeightDb: 0.3,
-    bassPunchDb: 0.2,
-    lowMidCleanDb: -0.2,
-    presenceDb: 0.2,
-    airShelfDb: 0.2,
-    stereoWidthTarget: 36,
-    harmonicDrive: 0.06,
-    glueRatio: 1.2,
-    characterNote: 'Geniş dinamik aralık (yüksek DR), akustik doğallık ve -14.4 LUFS / -1.2 dBTP şeffaf sınırlama.',
-  },
-  'general-modern': {
-    id: 'general-modern',
-    name: 'Modern Streaming Master (-14 LUFS)',
-    targetLufs: -14.0,
-    ceilingDbtp: -1.2,
-    subWeightDb: 0.3,
-    bassPunchDb: 0.2,
-    lowMidCleanDb: -0.2,
-    presenceDb: 0.2,
-    airShelfDb: 0.2,
-    stereoWidthTarget: 38,
-    harmonicDrive: 0.06,
-    glueRatio: 1.2,
-    characterNote: 'Varsayılan -14.0 LUFS · -1.2 dBTP streaming/dinamik uyumlu, gereksiz sıkıştırmasız şeffaf mastering.',
-  },
-};
+export { MASTERING_QUALITY_POLICY };
+export const MASTERING_PROFILES: Record<GenreId, MasteringProfile> = UNIFIED_MASTERING_PROFILES;
 
 /**
  * Lookahead Brickwall True-Peak Limiter with smooth gain envelope & iterative 4x oversampled
@@ -203,7 +118,8 @@ export function runMasteringEngine(
   const strict = options.strictRollback ?? true;
   const genre: GenreId =
     options.genreOverride === 'auto' ? currentAnalysis.genre : options.genreOverride;
-  const profile = MASTERING_PROFILES[genre] ?? MASTERING_PROFILES['general-modern'];
+  const profile = getMasteringProfile(genre);
+  const tuning = profile.adaptive;
   const modules: ModuleExecutionLog[] = [];
   const rollbacks: RollbackEvent[] = [];
 
@@ -281,41 +197,50 @@ export function runMasteringEngine(
     return res.accepted;
   };
 
-  // 1. Need-Driven Adaptive Tonal Balance EQ (ZERO fixed/blind cuts or boosts!)
+  // 1. Need-Driven Genre-Adaptive Tonal Balance EQ (ZERO fixed/blind cuts or boosts!)
   const b8 = currentAnalysis.bands8;
-  // Sub vs Kick balance check (20-60 Hz vs 60-120 Hz)
+  // Sub vs Kick balance check (20-60 Hz vs 60-120 Hz) using genre's adaptive tolerance
   const subDeficit = b8.bass60_120 - b8.sub20_60;
   const subGain =
-    subDeficit > 4.5
-      ? Number(clamp((subDeficit - 4.0) * 0.22 * adapt, 0, 0.8).toFixed(2))
-      : subDeficit < -5.5
-        ? Number(clamp((subDeficit + 5.0) * 0.2 * adapt, -0.8, 0).toFixed(2))
+    subDeficit > tuning.subDeficitTriggerDb
+      ? Number(clamp((subDeficit - (tuning.subDeficitTriggerDb - 0.5)) * 0.22 * adapt, 0, tuning.maxSubCorrectionDb).toFixed(2))
+      : subDeficit < tuning.subExcessTriggerDb
+        ? Number(clamp((subDeficit - (tuning.subExcessTriggerDb + 0.5)) * 0.2 * adapt, -tuning.maxSubCorrectionDb, 0).toFixed(2))
         : 0;
 
-  // 250-500 Hz warmth protection: ONLY trim if genuine mud STILL exceeds +7.2 dB above 500Hz-2kHz
+  // Kick punch support ONLY when 60-120 Hz is genuinely recessed under 120-250 Hz upper-bass
+  const kickRecess = b8.upperBass120_250 - b8.bass60_120;
+  const kickGain =
+    kickRecess > tuning.kickPunchTriggerDb
+      ? Number(clamp((kickRecess - (tuning.kickPunchTriggerDb - 0.4)) * 0.16 * adapt, 0, tuning.maxKickCorrectionDb).toFixed(2))
+      : 0;
+
+  // 250-500 Hz warmth protection: ONLY trim if genuine mud STILL exceeds genre's adaptive mud threshold
   const lowMidExcess = b8.lowMid250_500 - b8.mid500_2k;
   const lowMidGain =
-    lowMidExcess > 7.2
-      ? Number((-clamp((lowMidExcess - 6.8) * 0.2 * adapt, 0.2, 0.5)).toFixed(2))
+    lowMidExcess > tuning.lowMidMudTriggerDb
+      ? Number((-clamp((lowMidExcess - (tuning.lowMidMudTriggerDb - 0.4)) * 0.2 * adapt, 0.2, tuning.maxLowMidCutDb)).toFixed(2))
       : 0;
 
   // 2-6 kHz & 6-20 kHz vocal naturalness protection:
-  // Only add gentle air if upper bands are genuinely dull AND vocals aren't already bright/harsh!
+  // Only add gentle air/presence if upper bands are genuinely dull AND vocals aren't already bright/harsh!
   const upperDull = b8.mid500_2k - b8.upperMid2k_6k;
   const highDull = b8.mid500_2k - b8.presence6k_12k;
-  const vocalHarshRisk = currentAnalysis.vocalDetected && currentAnalysis.vocalHarshnessIndexDb > -8.5;
+  const vocalHarshRisk =
+    currentAnalysis.vocalDetected && currentAnalysis.vocalHarshnessIndexDb > tuning.vocalHarshGuardDb;
 
   const presGain =
-    !vocalHarshRisk && upperDull > 10.5
-      ? Number(clamp((upperDull - 10.0) * 0.14 * adapt, 0, 0.45).toFixed(2))
+    !vocalHarshRisk && upperDull > tuning.upperDullTriggerDb
+      ? Number(clamp((upperDull - (tuning.upperDullTriggerDb - 0.5)) * 0.14 * adapt, 0, tuning.maxPresenceCorrectionDb).toFixed(2))
       : 0;
   const airGain =
-    !vocalHarshRisk && highDull > 13.5
-      ? Number(clamp((highDull - 13.0) * 0.14 * adapt, 0, 0.5).toFixed(2))
+    !vocalHarshRisk && highDull > tuning.airDullTriggerDb
+      ? Number(clamp((highDull - (tuning.airDullTriggerDb - 0.5)) * 0.14 * adapt, 0, tuning.maxAirCorrectionDb).toFixed(2))
       : 0;
 
   const eqNeeded =
     Math.abs(subGain) >= 0.2 ||
+    Math.abs(kickGain) >= 0.2 ||
     Math.abs(lowMidGain) >= 0.2 ||
     Math.abs(presGain) >= 0.2 ||
     Math.abs(airGain) >= 0.2;
@@ -323,6 +248,7 @@ export function runMasteringEngine(
   if (eqNeeded) {
     const activeParts = [
       Math.abs(subGain) >= 0.2 ? `Sub 55 Hz ${subGain >= 0 ? '+' : ''}${subGain} dB` : null,
+      Math.abs(kickGain) >= 0.2 ? `Kick 90 Hz +${kickGain} dB` : null,
       Math.abs(lowMidGain) >= 0.2 ? `320 Hz ${lowMidGain} dB` : null,
       Math.abs(presGain) >= 0.2 ? `3 kHz +${presGain} dB` : null,
       Math.abs(airGain) >= 0.2 ? `10 kHz +${airGain} dB` : null,
@@ -335,9 +261,10 @@ export function runMasteringEngine(
       'Adaptive Tonal Balance EQ',
       `${profile.name} — sabit eğri yerine parçanın gerçek 8-bant ihtiyacına göre uyarlandı`,
       activeParts,
-      '250–500 Hz gövde ve vokal doğallığı korunarak yalnızca gereken bantlar dengelendi',
+      '250–500 Hz gövde, kick-bas ve vokal doğallığı korunarak yalnızca tespit edilen eksikler dengelendi',
       (draft) => {
         if (Math.abs(subGain) >= 0.2) applyStereoBiquad(draft, 'lowshelf', 65, 0.7071, subGain);
+        if (Math.abs(kickGain) >= 0.2) applyStereoBiquad(draft, 'peaking', 90, 1.4, kickGain);
         if (Math.abs(lowMidGain) >= 0.2) applyStereoBiquad(draft, 'peaking', 320, 1.4, lowMidGain);
         if (Math.abs(presGain) >= 0.2) applyStereoBiquad(draft, 'peaking', 3000, 1.1, presGain);
         if (Math.abs(airGain) >= 0.2) applyStereoBiquad(draft, 'highshelf', 10000, 0.7071, airGain);
@@ -351,7 +278,7 @@ export function runMasteringEngine(
     );
   }
 
-  // 2. Optional Controlled Reference Matching Curve (clamped ±3.5 dB)
+  // 2. Optional Controlled Reference Matching Curve (ONLY when explicitly enabled by user; clamped ±3.5 dB)
   if (options.referenceComparison) {
     const c = options.referenceComparison.clampedCorrectionsDb;
     runGuarded(
@@ -369,7 +296,7 @@ export function runMasteringEngine(
       }
     );
   } else {
-    pushBypass('master-reference-curve', 'Reference Tonal Matching', 'Referans parça seçilmedi — tür profili esas alındı');
+    pushBypass('master-reference-curve', 'Reference Tonal Matching', 'Referans eşleştirme kapalı — yalnızca parçanın kendi karakteri ve tür profili esas alındı');
   }
 
   // 3. Stereo & Phase Optimization — NEVER widen healthy stereo! Improve low-end mono safety when needed.
@@ -379,10 +306,10 @@ export function runMasteringEngine(
       'master-stereo',
       'Stereo & Low-End Phase Stabilization',
       `Alt frekans (<140 Hz) fazı ${currentAnalysis.lowEndPhaseCorrelation.toFixed(2)} — kulüp mono güvenliği için sabitlendi`,
-      '<115 Hz Mono Sabitleme (Genişletme Kapalı)',
+      `<${tuning.lowEndMonoCrossoverHz} Hz Mono Sabitleme (Genişletme Kapalı)`,
       'Stereo genişliği bozmadan mono uyumluluk ve faz güvenliği güçlendirildi',
       (draft) => {
-        monoMakerBelowHz(draft, 115);
+        monoMakerBelowHz(draft, tuning.lowEndMonoCrossoverHz);
       }
     );
   } else {
@@ -437,9 +364,12 @@ export function runMasteringEngine(
   const rawNeededGainDb = adaptiveTargetLufs - preLufs;
   const availableCleanHeadroomDb = profile.ceilingDbtp - prePeak;
 
-  // Dynamic Range Protection: never let brickwall limiter shave more than ~0.9 dB of peaks
-  // (scales even gentler when preserveCharacterWeight is higher)
-  const maxAllowedLimiterGrDb = clamp(1.25 - options.preserveCharacterWeight * 0.55, 0.55, 1.0);
+  // Dynamic Range Protection: identical technical ceiling across all profiles from MASTERING_QUALITY_POLICY
+  const maxAllowedLimiterGrDb = clamp(
+    MASTERING_QUALITY_POLICY.maxLimiterGainReductionDb + 0.25 - options.preserveCharacterWeight * 0.55,
+    0.55,
+    MASTERING_QUALITY_POLICY.maxLimiterGainReductionDb
+  );
   const maxDynamicSafeGainDb = availableCleanHeadroomDb + maxAllowedLimiterGrDb;
   const desiredGainDb = Number(
     clamp(Math.min(rawNeededGainDb, maxDynamicSafeGainDb), -4.0, 6.5).toFixed(2)
@@ -447,7 +377,7 @@ export function runMasteringEngine(
 
   let maxLimiterGr = 0;
   let postPeak = prePeak;
-  const needsPeakCeilingGuard = prePeak > profile.ceilingDbtp - 0.05;
+  const needsPeakCeilingGuard = prePeak > MASTERING_QUALITY_POLICY.ceilingDbtp - 0.05;
   const needsLevelAdjustment = Math.abs(desiredGainDb) >= 0.15 || needsPeakCeilingGuard;
 
   let loudnessAccepted = true;
@@ -455,8 +385,8 @@ export function runMasteringEngine(
     loudnessAccepted = runGuarded(
       'master-loudness-limiter',
       'Loudness Optimization & 4x True Peak Limiter',
-      `ITU-R BS.1770-4 adaptif hedef ${adaptiveTargetLufs.toFixed(1)} LUFS · 4x OS tavan ${profile.ceilingDbtp.toFixed(1)} dBTP (DR korumalı)`,
-      `Kazanç ${desiredGainDb >= 0 ? '+' : ''}${desiredGainDb.toFixed(1)} dB · Lookahead 3 ms Limiter (${profile.ceilingDbtp.toFixed(1)} dBTP)`,
+      `ITU-R BS.1770-4 adaptif hedef ${adaptiveTargetLufs.toFixed(1)} LUFS · 4x OS tavan ${MASTERING_QUALITY_POLICY.ceilingDbtp.toFixed(1)} dBTP (DR korumalı)`,
+      `Kazanç ${desiredGainDb >= 0 ? '+' : ''}${desiredGainDb.toFixed(1)} dB · Lookahead 3 ms Limiter (${MASTERING_QUALITY_POLICY.ceilingDbtp.toFixed(1)} dBTP)`,
       'Gereksiz loudness artışı ve limiter baskısı olmadan güvenli True Peak elde edildi',
       (draft) => {
         if (Math.abs(desiredGainDb) >= 0.05) {
@@ -466,19 +396,22 @@ export function runMasteringEngine(
             draft.right[i] *= gainLin;
           }
         }
-        const lim = applyTruePeakLimiter(draft, profile.ceilingDbtp);
+        const lim = applyTruePeakLimiter(draft, MASTERING_QUALITY_POLICY.ceilingDbtp);
         maxLimiterGr = lim.maxGainReductionDb;
         postPeak = measureTruePeakDbtp(draft);
       },
-      { enforceTruePeakCeiling: -1.2, allowDrDropMax: 1.5 }
+      {
+        enforceTruePeakCeiling: MASTERING_QUALITY_POLICY.ceilingDbtp,
+        allowDrDropMax: MASTERING_QUALITY_POLICY.maxDrLoss,
+      }
     );
 
     if (loudnessAccepted && modules[modules.length - 1]?.active) {
       modules[modules.length - 1].parameters = `Kazanç ${desiredGainDb >= 0 ? '+' : ''}${desiredGainDb.toFixed(1)} dB · Maks GR -${maxLimiterGr.toFixed(1)} dB · 4x TP ${postPeak.toFixed(2)} dBTP`;
     } else if (!loudnessAccepted) {
-      // Safe fallback: apply ONLY transparent -1.2 dBTP ceiling guard without pushing loudness gain
+      // Safe fallback: apply ONLY transparent ceiling guard without pushing loudness gain
       const safeBuf = cloneBuffer(currentBuf);
-      const lim = applyTruePeakLimiter(safeBuf, profile.ceilingDbtp);
+      const lim = applyTruePeakLimiter(safeBuf, MASTERING_QUALITY_POLICY.ceilingDbtp);
       maxLimiterGr = lim.maxGainReductionDb;
       currentBuf = safeBuf;
     }
@@ -486,16 +419,17 @@ export function runMasteringEngine(
     pushBypass(
       'master-loudness-limiter',
       'Loudness Optimization & 4x True Peak Limiter',
-      `Loudness (${preLufs.toFixed(1)} LUFS) ve 4x True Peak (${prePeak.toFixed(2)} dBTP ≤ ${profile.ceilingDbtp.toFixed(1)} dBTP) zaten ideal — gereksiz kazanç/limiter uygulanmadı`
+      `Loudness (${preLufs.toFixed(1)} LUFS) ve 4x True Peak (${prePeak.toFixed(2)} dBTP ≤ ${MASTERING_QUALITY_POLICY.ceilingDbtp.toFixed(1)} dBTP) zaten ideal — gereksiz kazanç/limiter uygulanmadı`
     );
   }
 
   const effectiveProfile: MasteringProfile = {
     ...profile,
     targetLufs: Number(adaptiveTargetLufs.toFixed(1)),
+    ceilingDbtp: MASTERING_QUALITY_POLICY.ceilingDbtp,
   };
 
-  const eqDeltaSum = Math.abs(subGain) + Math.abs(lowMidGain) + Math.abs(presGain) + Math.abs(airGain);
+  const eqDeltaSum = Math.abs(subGain) + Math.abs(kickGain) + Math.abs(lowMidGain) + Math.abs(presGain) + Math.abs(airGain);
   const characterPreservationPct = Math.round(clamp(99 - eqDeltaSum * 2.5 - maxLimiterGr * 1.8, 82, 99));
 
   return {

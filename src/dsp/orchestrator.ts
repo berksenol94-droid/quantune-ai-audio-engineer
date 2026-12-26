@@ -187,7 +187,7 @@ export async function runOneClickPipeline(input: OrchestratorInput): Promise<Orc
   mark(
     2,
     'done',
-    `${beforeAnalysis.genreLabel} · ${beforeAnalysis.bpm} BPM · ${beforeAnalysis.musicalKey}`,
+    `${beforeAnalysis.genreLabel} (%${beforeAnalysis.genreConfidence}) · ${beforeAnalysis.bpm} BPM · ${beforeAnalysis.musicalKey}`,
     Math.max(2, Math.round(performance.now() - t0))
   );
   await yieldFrame();
@@ -350,9 +350,11 @@ export async function runOneClickPipeline(input: OrchestratorInput): Promise<Orc
   // Step 9: 9-Point Mandatory Independent Quality Control
   t0 = performance.now();
   mark(8, 'running', '9 zorunlu bağımsız kalite kontrolü ve gerçek PCM doğrulaması yapılıyor...');
+  const manualGenreHint =
+    input.settings.genreOverride === 'auto' ? undefined : input.settings.genreOverride;
   let afterAnalysis = analyzeAudioBuffer(currentBuf, {
     fastMode: false,
-    genreHint: effectiveGenre,
+    genreHint: manualGenreHint,
   });
   let qcReport = runIndependentQualityAudit(
     beforeAnalysis,
@@ -374,7 +376,7 @@ export async function runOneClickPipeline(input: OrchestratorInput): Promise<Orc
     applyTruePeakLimiter(recoveredBuf, masteringResult.profile.ceilingDbtp);
     const recoveredAnalysis = analyzeAudioBuffer(recoveredBuf, {
       fastMode: false,
-      genreHint: effectiveGenre,
+      genreHint: manualGenreHint,
     });
     const recoveryRollback: RollbackEvent = {
       stage: 'mastering',

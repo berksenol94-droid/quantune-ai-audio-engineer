@@ -11,7 +11,7 @@ export type GenreId =
   | 'arabic-deep-house'
   | 'melodic-house'
   | 'organic-house'
-  | 'general-modern';
+  | 'unknown-hybrid';
 
 export type StemRole = 'drums' | 'bass' | 'vocals' | 'synths';
 
@@ -69,11 +69,31 @@ export interface DetectedIssue {
   recommendedAction: string;
 }
 
+export interface GenreScoreDetail {
+  genre: GenreId;
+  label: string;
+  score: number; // 0..100 raw multi-feature match score
+  probabilityPct: number; // 0..100 calibrated likelihood
+}
+
+export interface GenreFeatureBreakdown {
+  bpmRhythmScore: number;
+  kickBassCharacter: string;
+  percussionDensity: number; // 0..100
+  offbeatGrooveRatio: number; // 0..100
+  hijazModalIndex: number; // 0..100 (Phrygian Dominant / Hijaz scale affinity)
+  vocalInstrumentCue: string;
+  stereoCharacter: string;
+}
+
 export interface AnalysisReport {
   // Musical character
   genre: GenreId;
   genreLabel: string;
   genreConfidence: number;
+  genreScores: GenreScoreDetail[];
+  genreEvidence: string;
+  genreFeatures: GenreFeatureBreakdown;
   bpm: number;
   musicalKey: string;
   vocalPresence: number; // 0..100%

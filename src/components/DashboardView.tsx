@@ -24,6 +24,7 @@ import { SpectrumCanvas, WaveformCanvas } from './WaveformSpectrumCanvas';
 interface DashboardViewProps {
   fileName: string | null;
   sourceFormat: string;
+  sourceOrigin: 'user' | 'synthetic';
   sourceBuffer: StereoBuffer | null;
   processedBuffer: StereoBuffer | null;
   previewAnalysis: AnalysisReport | null;
@@ -51,6 +52,7 @@ interface DashboardViewProps {
 export const DashboardView: React.FC<DashboardViewProps> = ({
   fileName,
   sourceFormat,
+  sourceOrigin,
   sourceBuffer,
   processedBuffer,
   previewAnalysis,
@@ -138,11 +140,11 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             </button>
           </div>
 
-          {/* Quick studio demo tracks so users can immediately test real DSP */}
+          {/* Quick synthetic test tracks — strictly for testing, user audio always runs directly */}
           <div className="border-t border-[#202736] pt-4">
             <div className="flex items-center justify-between mb-2.5">
               <span className="text-xs font-medium text-[#94A3B8]">
-                Anında Test İçin Stüdyo Referans Parçaları (Gerçek PCM Sentezi)
+                Sentetik Test Parçaları (Yalnızca Test Amaçlı · Kendi Dosyanızı Yukarıdan Yükleyin)
               </span>
               <button
                 type="button"
@@ -197,7 +199,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                 : session
                   ? `Tamamlandı (${(session.totalProcessingMs / 1000).toFixed(2)} sn) · ${session.qcReport.overallStatus}`
                   : sourceBuffer
-                    ? `Hazır: ${fileName} (${sourceFormat.toUpperCase()} · ${(sourceBuffer.sampleRate / 1000).toFixed(1)} kHz)`
+                    ? `Hazır (${sourceOrigin === 'user' ? 'Kullanıcı Dosyası' : 'Sentetik Test Sinyali'}): ${fileName} (${sourceFormat.toUpperCase()} · ${(sourceBuffer.sampleRate / 1000).toFixed(1)} kHz)`
                     : 'Başlamak için bir ses dosyası yükleyin veya test parçası seçin.'}
             </p>
 
@@ -421,9 +423,9 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             <h2 className="text-sm font-semibold text-[#F8FAFC]">Önce / Sonra Mühendislik Özeti</h2>
             <p className="text-xs text-[#8B97AD] mt-0.5">
               {session
-                ? `${session.masteringProfile.name} · ${session.beforeAnalysis.bpm} BPM · ${session.beforeAnalysis.musicalKey} · Karakter Koruma %${session.characterPreservationPct}`
+                ? `${session.beforeAnalysis.genreLabel} (%${session.beforeAnalysis.genreConfidence}) · Profil: ${session.masteringProfile.name} · ${session.beforeAnalysis.bpm} BPM · ${session.beforeAnalysis.musicalKey} · Karakter Koruma %${session.characterPreservationPct}`
                 : before
-                  ? `Ön Tarama: ${before.genreLabel} · ${before.bpm} BPM · ${before.musicalKey} · ${before.issues.length} sorun tespit edildi`
+                  ? `Ön Tarama (${sourceOrigin === 'user' ? 'Kullanıcı Dosyası' : 'Sentetik Test'}): ${before.genreLabel} (%${before.genreConfidence}) · ${before.bpm} BPM · ${before.musicalKey} · ${before.issues.length} sorun tespit edildi`
                   : 'Karşılaştırma verileri parça yüklendiğinde hesaplanır.'}
             </p>
           </div>

@@ -127,6 +127,7 @@ export default function App() {
 
   const [fileName, setFileName] = useState<string | null>(null);
   const [sourceFormat, setSourceFormat] = useState<string>('wav');
+  const [sourceOrigin, setSourceOrigin] = useState<'user' | 'synthetic'>('synthetic');
   const [sourceBuffer, setSourceBuffer] = useState<StereoBuffer | null>(null);
   const [sourceSha256, setSourceSha256] = useState<string | null>(null);
   const [previewAnalysis, setPreviewAnalysis] = useState<AnalysisReport | null>(null);
@@ -145,6 +146,7 @@ export default function App() {
   // Reference track state
   const [referenceAudio, setReferenceAudio] = useState<{
     name: string;
+    origin: 'user' | 'synthetic';
     buffer: StereoBuffer;
     analysis: AnalysisReport;
   } | null>(null);
@@ -204,7 +206,7 @@ export default function App() {
   }, [settings.loudnessMatchedAB]);
 
   const loadSourceAudio = useCallback(
-    async (buf: StereoBuffer, name: string, format: string, genreHint?: GenreId) => {
+    async (buf: StereoBuffer, name: string, format: string, origin: 'user' | 'synthetic') => {
       setErrorBanner(null);
       setExportMessage(null);
       playerRef.current?.stop();
@@ -214,6 +216,7 @@ export default function App() {
       activeRunIdRef.current = null;
       setFileName(name);
       setSourceFormat(format);
+      setSourceOrigin(origin);
       setSourceBuffer(buf);
       setProcessedBuffer(null);
       setPreparedWavBytes(null);
@@ -221,9 +224,10 @@ export default function App() {
       setPipelineSteps(createInitialPipelineSteps());
       setAbMode('original');
 
+      // Always run real multi-feature automatic genre detection (never bypass with preset hint)
       const [sha, preAnalysis] = await Promise.all([
         computeBufferSha256(buf),
-        Promise.resolve(analyzeAudioBuffer(buf, { fastMode: true, genreHint })),
+        Promise.resolve(analyzeAudioBuffer(buf, { fastMode: true })),
       ]);
       setSourceSha256(sha);
       setPreviewAnalysis(preAnalysis);
@@ -232,11 +236,11 @@ export default function App() {
     []
   );
 
-  // Load default realistic studio track on first mount so user can click ANALYZE & IMPROVE immediately
+  // Load initial synthetic test track on first mount so DSP pipeline can be tested immediately
   useEffect(() => {
     const initial = DEMO_TRACK_PRESETS[0];
     const buf = synthesizeDemoTrack(initial.id, 6.0, 44100);
-    void loadSourceAudio(buf, `${initial.title}.wav`, 'wav', initial.genreHint);
+    void loadSourceAudio(buf, `${initial.title}.wav`, 'wav', 'synthetic');
   }, [loadSourceAudio]);
 
   const handleFileUpload = async (file: File) => {
@@ -244,7 +248,11 @@ export default function App() {
       setErrorBanner(null);
       const ext = file.name.split('.').pop()?.toLowerCase() || 'wav';
       const buf = await decodeAudioFile(file);
-      await loadSourceAudio(buf, file.name, ext);
+      // Do not carry synthetic test references onto a real user upload unless user re-enables explicitly
+      if (referenceAudio?.origin === 'synthetic') {
+        setSettings((s) => (s.referenceMatchEnabled ? { ...s, referenceMatchEnabled: false } : s));
+      }
+      await loadSourceAudio(buf, file.name, ext, 'user');
     } catch (err) {
       setErrorBanner(
         err instanceof Error
@@ -257,7 +265,7 @@ export default function App() {
   const handleSelectDemo = (presetId: string) => {
     const preset = DEMO_TRACK_PRESETS.find((p) => p.id === presetId) ?? DEMO_TRACK_PRESETS[0];
     const buf = synthesizeDemoTrack(preset.id, 6.0, 44100);
-    void loadSourceAudio(buf, `${preset.title}.wav`, 'wav', preset.genreHint);
+    void loadSourceAudio(buf, `${preset.title}.wav`, 'wav', 'synthetic');
   };
 
   const handleRunPipeline = async () => {
@@ -456,8 +464,7 @@ export default function App() {
     try {
       const buf = await decodeAudioFile(file);
       const analysis = analyzeAudioBuffer(buf, { fastMode: true });
-      setReferenceAudio({ name: file.name, buffer: buf, analysis });
-      setSettings((s) => ({ ...s, referenceMatchEnabled: true }));
+      setReferenceAudio({ name: file.name, origin: 'user', buffer: buf, analysis });
     } catch {
       setErrorBanner('Referans ses dosyası okunamadı.');
     }
@@ -465,13 +472,13 @@ export default function App() {
 
   const handleLoadGenreReference = (genre: GenreId) => {
     const buf = synthesizeGenreReference(genre, 4.0, 44100);
-    const analysis = analyzeAudioBuffer(buf, { fastMode: true, genreHint: genre });
+    const analysis = analyzeAudioBuffer(buf, { fastMode: true });
     setReferenceAudio({
-      name: `${GENRE_LABELS[genre]} Studio Target`,
+      name: `${GENRE_LABELS[genre]} Sentetik Test Referansı`,
+      origin: 'synthetic',
       buffer: buf,
       analysis,
     });
-    setSettings((s) => ({ ...s, referenceMatchEnabled: true }));
   };
 
   const liveReferenceComparison = useMemo(() => {
@@ -653,6 +660,7 @@ export default function App() {
             <DashboardView
               fileName={fileName}
               sourceFormat={sourceFormat}
+              sourceOrigin={sourceOrigin}
               sourceBuffer={sourceBuffer}
               processedBuffer={processedBuffer}
               previewAnalysis={previewAnalysis}
@@ -684,6 +692,7 @@ export default function App() {
             <AudioImportView
               fileName={fileName}
               sourceFormat={sourceFormat}
+              sourceOrigin={sourceOrigin}
               sourceSha256={sourceSha256}
               sourceBuffer={sourceBuffer}
               stems={stems}
@@ -742,6 +751,7 @@ export default function App() {
           {activeSection === 'qc' && (
             <QualityControlView
               session={session}
+              sourceOrigin={sourceOrigin}
               verificationItems={verificationItems}
               onRunVerificationSuite={handleRunVerification}
             />

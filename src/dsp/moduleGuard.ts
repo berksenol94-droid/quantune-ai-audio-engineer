@@ -137,11 +137,13 @@ export function runModuleWithSelectiveRollback(
     }
   }
 
-  // 6. Dynamic Range over-compression guard (protects natural dynamics even on DR 12+ mixes)
+  // 6. Dynamic Range over-compression guard (both per-module and cumulative vs original source baseline)
   if (!rejectReason) {
     const drDrop = beforeMetrics.dynamicRangeDr - afterMetrics.dynamicRangeDr;
-    if (drDrop > maxDrDrop || (afterMetrics.dynamicRangeDr < 6.0 && drDrop > 1.0)) {
-      rejectReason = `${policy.moduleName} dinamik aralığı aşırı sıkıştırdı (DR ${beforeMetrics.dynamicRangeDr.toFixed(1)} -> ${afterMetrics.dynamicRangeDr.toFixed(1)}, kayıp ${drDrop.toFixed(1)} DR > limit ${maxDrDrop.toFixed(1)} DR)`;
+    const baseline = policy.baselineAnalysis ?? currentAnalysis;
+    const cumDrDrop = baseline.dynamicRangeDr - afterMetrics.dynamicRangeDr;
+    if (drDrop > maxDrDrop || cumDrDrop > maxDrDrop || (afterMetrics.dynamicRangeDr < 6.0 && drDrop > 1.0)) {
+      rejectReason = `${policy.moduleName} dinamik aralığı aşırı sıkıştırdı (DR ${baseline.dynamicRangeDr.toFixed(1)} -> ${afterMetrics.dynamicRangeDr.toFixed(1)}, kümülatif kayıp ${cumDrDrop.toFixed(1)} DR > limit ${maxDrDrop.toFixed(1)} DR)`;
       restoredMetric = 'Dynamic Range';
     }
   }

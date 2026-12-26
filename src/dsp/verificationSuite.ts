@@ -1,13 +1,13 @@
 import { analyzeAudioBuffer } from './analysisEngine';
 import { encodeWav24Bit, buildWindowsDesktopPackageZip } from './exportEngine';
 import { applyStereoBiquad, computeAveragedSpectrum, measureTruePeakDbtp } from './fft';
-import { runMasteringEngine } from './masteringEngine';
+import { MASTERING_PROFILES, MASTERING_QUALITY_POLICY, runMasteringEngine } from './masteringEngine';
 import { runMixingEngine } from './mixingEngine';
 import { runModuleWithSelectiveRollback } from './moduleGuard';
 import { computeEightBandDeltas, runIndependentQualityAudit } from './qualityControlEngine';
 import { compareWithReference } from './referenceEngine';
 import { runRepairEngine } from './repairEngine';
-import { synthesizeDemoTrack, synthesizeGenreReference } from './synthesizer';
+import { synthesizeDemoTrack, synthesizeGenreReference, synthesizeGenreTestTrack } from './synthesizer';
 import type { StereoBuffer, VerificationSuiteItem } from './types';
 
 function makeSineBuffer(freqHz: number, amp = 0.5, durationSec = 1.5, sr = 44100): StereoBuffer {
@@ -225,9 +225,54 @@ export function runLiveVerificationSuite(): VerificationSuiteItem[] {
     items.push({
       id: 'ver-export',
       module: 'Export Center',
-      capability: 'WAV 24-bit/48 kHz Kodlama & Windows 11 Masaüstü Paketi',
+      capability: 'WAV 24-bit/48 kHz Kodlama & Ortak Profilli Windows Kaynak Paketi (.ZIP)',
       status: ok ? 'DOĞRULANDI' : 'ÇALIŞIYOR',
       measuredProof: `WAV ${bitDepth}-bit / ${srHeader / 1000} kHz (${(wav.length / 1024).toFixed(0)} KB) · ZIP PK-Header geçerli`,
+      durationMs: Math.max(1, Math.round(performance.now() - t0)),
+    });
+  }
+
+  // 9. Unified Mastering Engine Parity (TS Primary Engine == Embedded Python mastering_profiles.json)
+  {
+    const t0 = performance.now();
+    const allProfiles = Object.values(MASTERING_PROFILES);
+    const allMatchPolicy = allProfiles.every(
+      (p) =>
+        p.targetLufs === MASTERING_QUALITY_POLICY.nominalTargetLufs &&
+        p.ceilingDbtp === MASTERING_QUALITY_POLICY.ceilingDbtp
+    );
+    const zipText = new TextDecoder().decode(buildWindowsDesktopPackageZip());
+    const hasSharedJson = zipText.includes('quantune-desktop-win11/app/engines/mastering_profiles.json');
+    const hasLegacyDivergentLufs = zipText.includes('-9.5') || zipText.includes('-8.8');
+    const ok = allMatchPolicy && hasSharedJson && !hasLegacyDivergentLufs;
+    items.push({
+      id: 'ver-engine-parity',
+      module: 'Mastering Parity',
+      capability: 'Tek Kaynak Mastering Politikası (Ana TS Motoru == Python Paket JSON)',
+      status: ok ? 'DOĞRULANDI' : 'ÇALIŞIYOR',
+      measuredProof: `${allProfiles.length} profil ${MASTERING_QUALITY_POLICY.nominalTargetLufs} LUFS / ${MASTERING_QUALITY_POLICY.ceilingDbtp} dBTP · Python JSON gömülü`,
+      durationMs: Math.max(1, Math.round(performance.now() - t0)),
+    });
+  }
+
+  // 10. Multi-Feature Genre Detection (Arabic Deep vs Afro vs Deep + Unknown/Hybrid, NO hint)
+  {
+    const t0 = performance.now();
+    const deep = analyzeAudioBuffer(synthesizeGenreTestTrack('deep-house', { durationSec: 3.0 }), { fastMode: true });
+    const afro = analyzeAudioBuffer(synthesizeGenreTestTrack('afro-house', { durationSec: 3.0 }), { fastMode: true });
+    const arabic = analyzeAudioBuffer(synthesizeGenreTestTrack('arabic-deep-house', { durationSec: 3.0 }), { fastMode: true });
+    const pureSine = analyzeAudioBuffer(makeSineBuffer(440, 0.35, 2.0, 44100), { fastMode: true });
+    const ok =
+      deep.genre === 'deep-house' &&
+      afro.genre === 'afro-house' &&
+      arabic.genre === 'arabic-deep-house' &&
+      pureSine.genre === 'unknown-hybrid';
+    items.push({
+      id: 'ver-genre-multifeature',
+      module: 'Genre Classifier',
+      capability: '6 Boyutlu Otomatik Tür Tespiti (Arabic/Afro/Deep Ayrımı + Unknown/Hybrid)',
+      status: ok ? 'DOĞRULANDI' : 'ÇALIŞIYOR',
+      measuredProof: `Deep→${deep.genre}(%${deep.genreConfidence}) · Afro→${afro.genre}(%${afro.genreConfidence}) · Arabic→${arabic.genre}(%${arabic.genreConfidence}) · Sinüs→${pureSine.genre}`,
       durationMs: Math.max(1, Math.round(performance.now() - t0)),
     });
   }

@@ -239,9 +239,9 @@ export const MasteringView: React.FC<MasteringViewProps> = ({
       <section className="bg-[#131720] border border-[#262D3D] rounded-lg p-6 space-y-5">
         <div className="flex flex-wrap items-center justify-between gap-4 pb-4 border-b border-[#202736]">
           <div>
-            <h1 className="text-xl font-semibold text-[#F8FAFC]">Genre-Aware Mastering Engine</h1>
+            <h1 className="text-xl font-semibold text-[#F8FAFC]">Genre-Aware Adaptive Mastering Engine</h1>
             <p className="text-xs text-[#8B97AD] mt-1">
-              Sabit EQ eğrisi yerine parçanın 8-bant spektral sapmasına ve vokal doğallığına göre uyarlanabilir mastering uygular; dinamik aralığı gereksiz sıkıştırmaz.
+              Tüm tür profilleri tek ortak mastering kaynağından beslenir (-14.0 LUFS adaptif politika · -1.2 dBTP tavan). Sabit/kör EQ uygulanmaz; yalnızca parçada tespit edilen sorunlar düzeltilir.
             </p>
           </div>
           <div className="flex items-center gap-3">

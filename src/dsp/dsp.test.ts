@@ -12,14 +12,15 @@ import {
   verifyWav24BitHeader,
 } from './exportEngine';
 import { computeAveragedSpectrum, dbToLinear, measureLufsAndLra, measureTruePeakDbtp } from './fft';
-import { runMasteringEngine } from './masteringEngine';
+import { MASTERING_PROFILES, MASTERING_QUALITY_POLICY, runMasteringEngine } from './masteringEngine';
+import { buildSharedProfilesSnapshot } from './masteringProfiles';
 import { runModuleWithSelectiveRollback } from './moduleGuard';
 import { runOneClickPipeline } from './orchestrator';
 import { evaluateStageGate, runIndependentQualityAudit } from './qualityControlEngine';
 import { compareWithReference } from './referenceEngine';
 import { runRepairEngine } from './repairEngine';
-import { synthesizeDemoTrack, synthesizeGenreReference } from './synthesizer';
-import type { EngineSettings, StereoBuffer } from './types';
+import { synthesizeDemoTrack, synthesizeGenreReference, synthesizeGenreTestTrack } from './synthesizer';
+import type { EngineSettings, GenreId, StereoBuffer } from './types';
 import { runLiveVerificationSuite } from './verificationSuite';
 
 function decodeWav24BitStereo(bytes: Uint8Array): StereoBuffer {
@@ -347,9 +348,9 @@ test('WAV 24-bit/48kHz encoder and Windows 11 Desktop ZIP archive produce valid 
   assert.ok(text.includes('build_windows_exe.ps1'));
 });
 
-test('Live Verification Suite confirms all 8 DSP modules as DOĞRULANDI', () => {
+test('Live Verification Suite confirms all 10 DSP modules as DOĞRULANDI', () => {
   const results = runLiveVerificationSuite();
-  assert.equal(results.length, 8);
+  assert.equal(results.length, 10);
   for (const item of results) {
     assert.equal(item.status, 'DOĞRULANDI', `Verification failed for ${item.id}: ${item.measuredProof}`);
   }
@@ -511,4 +512,198 @@ test('Step 11 captures real error message, failing function name, and stack trac
     r1.session.finalMasterVerification?.wavSha256,
     r2.session.finalMasterVerification?.wavSha256
   );
+});
+
+test('Unified Mastering Engine Parity: all 6 profiles share -14.0 LUFS / -1.2 dBTP policy and match embedded Python desktop JSON', () => {
+  const expectedGenres: GenreId[] = [
+    'deep-house',
+    'afro-house',
+    'arabic-deep-house',
+    'melodic-house',
+    'organic-house',
+    'unknown-hybrid',
+  ];
+
+  for (const g of expectedGenres) {
+    const prof = MASTERING_PROFILES[g];
+    assert.ok(prof, `Missing profile for ${g}`);
+    assert.equal(prof.targetLufs, MASTERING_QUALITY_POLICY.nominalTargetLufs, `${g} targetLufs diverged`);
+    assert.equal(prof.ceilingDbtp, MASTERING_QUALITY_POLICY.ceilingDbtp, `${g} ceilingDbtp diverged`);
+  }
+
+  // Verify embedded Python desktop ZIP embeds the exact shared mastering_profiles.json and drops legacy divergent LUFS targets
+  const zipText = new TextDecoder().decode(buildWindowsDesktopPackageZip());
+  assert.ok(
+    zipText.includes('quantune-desktop-win11/app/engines/mastering_profiles.json'),
+    'Desktop package must embed shared mastering_profiles.json'
+  );
+  const snapshotJson = JSON.stringify(buildSharedProfilesSnapshot(), null, 2);
+  assert.ok(zipText.includes(snapshotJson), 'Embedded mastering_profiles.json must match TS single-source snapshot identically');
+  assert.ok(!zipText.includes('-9.5'), 'Legacy divergent -9.5 LUFS target must be removed from Python engine');
+  assert.ok(!zipText.includes('-9.2'), 'Legacy divergent -9.2 LUFS target must be removed from Python engine');
+  assert.ok(!zipText.includes('-8.8'), 'Legacy divergent -8.8 LUFS target must be removed from Python engine');
+  assert.ok(
+    zipText.includes('hazır derlenmiş bir `.exe` ikili dosyası içermez'),
+    'README must honestly state no prebuilt EXE is included'
+  );
+});
+
+test('Multi-feature automatic genre detection accurately classifies all 5 house genres without genreHint', () => {
+  const houseGenres: Exclude<GenreId, 'unknown-hybrid'>[] = [
+    'deep-house',
+    'afro-house',
+    'arabic-deep-house',
+    'melodic-house',
+    'organic-house',
+  ];
+
+  for (const expected of houseGenres) {
+    const buf = synthesizeGenreTestTrack(expected, { durationSec: 5.0, sampleRate: 44100 });
+    const report = analyzeAudioBuffer(buf, { fastMode: false });
+    assert.equal(
+      report.genre,
+      expected,
+      `Expected ${expected}, got ${report.genre} (${report.genreConfidence}%). Evidence: ${report.genreEvidence}. Scores: ${JSON.stringify(report.genreScores)}`
+    );
+    assert.equal(report.genreScores.length, 5);
+    assert.ok(report.genreConfidence >= 42 && report.genreConfidence <= 95, `Confidence out of grounded bounds: ${report.genreConfidence}`);
+    assert.ok(report.genreEvidence.length > 15);
+  }
+});
+
+test('Same-BPM (120 BPM) disambiguation separates Arabic Deep House, Afro House, and Deep House via non-BPM acoustic features', () => {
+  const deep120 = analyzeAudioBuffer(
+    synthesizeGenreTestTrack('deep-house', { bpmOverride: 120, durationSec: 5.0 }),
+    { fastMode: false }
+  );
+  const afro120 = analyzeAudioBuffer(
+    synthesizeGenreTestTrack('afro-house', { bpmOverride: 120, durationSec: 5.0 }),
+    { fastMode: false }
+  );
+  const arabic120 = analyzeAudioBuffer(
+    synthesizeGenreTestTrack('arabic-deep-house', { bpmOverride: 120, durationSec: 5.0 }),
+    { fastMode: false }
+  );
+
+  assert.equal(
+    deep120.genre,
+    'deep-house',
+    `Deep House @120 BPM misclassified as ${deep120.genre}: ${deep120.genreEvidence} | ${JSON.stringify(deep120.genreScores)}`
+  );
+  assert.equal(
+    afro120.genre,
+    'afro-house',
+    `Afro House @120 BPM misclassified as ${afro120.genre}: ${afro120.genreEvidence} | ${JSON.stringify(afro120.genreScores)}`
+  );
+  assert.equal(
+    arabic120.genre,
+    'arabic-deep-house',
+    `Arabic Deep House @120 BPM misclassified as ${arabic120.genre}: ${arabic120.genreEvidence} | ${JSON.stringify(arabic120.genreScores)}`
+  );
+  assert.ok(
+    arabic120.genreFeatures.hijazModalIndex > deep120.genreFeatures.hijazModalIndex,
+    `Arabic Hijaz index (${arabic120.genreFeatures.hijazModalIndex}) must exceed Deep House (${deep120.genreFeatures.hijazModalIndex})`
+  );
+  assert.ok(
+    afro120.genreFeatures.percussionDensity > deep120.genreFeatures.percussionDensity,
+    `Afro percussion density (${afro120.genreFeatures.percussionDensity}) must exceed Deep House (${deep120.genreFeatures.percussionDensity})`
+  );
+});
+
+test('Insufficient or non-house evidence returns Unknown / Hybrid with honest low confidence', () => {
+  const pureSine = analyzeAudioBuffer(makeSine(440, 0.35, 3.0, 44100), { fastMode: false });
+  assert.equal(pureSine.genre, 'unknown-hybrid');
+  assert.equal(pureSine.genreLabel, 'Unknown / Hybrid');
+  assert.ok(pureSine.genreConfidence <= 35, `Expected low confidence on pure sine, got ${pureSine.genreConfidence}`);
+
+  const slowAmbient = analyzeAudioBuffer(
+    synthesizeGenreTestTrack('unknown-hybrid', { bpmOverride: 92, durationSec: 4.0 }),
+    { fastMode: false }
+  );
+  assert.equal(slowAmbient.genre, 'unknown-hybrid');
+  assert.equal(slowAmbient.genreLabel, 'Unknown / Hybrid');
+  assert.ok(slowAmbient.genreConfidence <= 48, `Expected conservative confidence on non-house signal, got ${slowAmbient.genreConfidence}`);
+});
+
+test('Adaptive mastering enforces identical quality limits across all genres and keeps reference matching strictly opt-in', async () => {
+  const genres: GenreId[] = [
+    'deep-house',
+    'afro-house',
+    'arabic-deep-house',
+    'melodic-house',
+    'organic-house',
+    'unknown-hybrid',
+  ];
+
+  const syntheticRef = synthesizeGenreReference('deep-house', 3.0, 44100);
+  const baseSettings: EngineSettings = {
+    chunkSizeFrames: 32768,
+    fastPreScanMode: true,
+    strictQcRollback: true,
+    preserveCharacterWeight: 0.65,
+    genreOverride: 'auto',
+    referenceMatchEnabled: false,
+    referenceStrengthPct: 55,
+    loudnessMatchedAB: true,
+    exportSampleRate: 48000,
+    ramBudgetGb: 8,
+  };
+
+  for (const g of genres) {
+    const src = synthesizeGenreTestTrack(g, { durationSec: 3.0, sampleRate: 44100 });
+    const res = await runOneClickPipeline({
+      fileName: `synthetic_${g}.wav`,
+      sourceFormat: 'wav',
+      sourceBuffer: src,
+      settings: baseSettings,
+      referenceAudio: { name: 'Synthetic Ref', buffer: syntheticRef },
+    });
+
+    // Reference matching MUST stay disabled when referenceMatchEnabled === false
+    assert.equal(res.session.referenceComparison, null, `Reference matching must stay off unless enabled (${g})`);
+    assert.equal(res.session.qcReport.approved, true, `QC failed for ${g}: ${res.session.qcReport.summary}`);
+    assert.ok(
+      res.session.afterAnalysis.truePeakDbtp <= MASTERING_QUALITY_POLICY.ceilingDbtp,
+      `True Peak exceeded ceiling on ${g}: ${res.session.afterAnalysis.truePeakDbtp}`
+    );
+    const drLoss = res.session.beforeAnalysis.dynamicRangeDr - res.session.afterAnalysis.dynamicRangeDr;
+    assert.ok(
+      drLoss <= MASTERING_QUALITY_POLICY.maxDrLoss,
+      `DR loss exceeded policy on ${g}: ${drLoss}`
+    );
+  }
+});
+
+test('Failed QC strictly blocks final WAV export in One-Click Orchestrator', async () => {
+  // Construct an anti-phase signal and run with strictQcRollback=false so QC fails deterministically
+  const base = makeSine(220, 0.35, 2.0, 44100);
+  const antiPhase: StereoBuffer = {
+    left: new Float32Array(base.left),
+    right: base.right.map((v) => -v),
+    sampleRate: base.sampleRate,
+    duration: base.duration,
+  };
+  const settings: EngineSettings = {
+    chunkSizeFrames: 32768,
+    fastPreScanMode: true,
+    strictQcRollback: false,
+    preserveCharacterWeight: 0.65,
+    genreOverride: 'auto',
+    referenceMatchEnabled: false,
+    referenceStrengthPct: 55,
+    loudnessMatchedAB: true,
+    exportSampleRate: 48000,
+    ramBudgetGb: 8,
+  };
+
+  const result = await runOneClickPipeline({
+    fileName: 'anti_phase_fail.wav',
+    sourceFormat: 'wav',
+    sourceBuffer: antiPhase,
+    settings,
+  });
+
+  assert.equal(result.session.qcReport.approved, false, 'Anti-phase master must fail independent QC');
+  assert.equal(result.finalWavBytes, null, 'Failed QC must strictly prevent finalWavBytes allocation');
+  assert.equal(result.steps[10].status, 'error', 'Step 11 must report error / export blocked when QC fails');
 });

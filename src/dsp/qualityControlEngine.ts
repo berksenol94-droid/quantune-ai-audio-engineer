@@ -1,5 +1,6 @@
 import { analyzeAudioBuffer } from './analysisEngine';
 import { encodeWav24Bit } from './exportEngine';
+import { MASTERING_QUALITY_POLICY } from './masteringProfiles';
 import type {
   AnalysisReport,
   BandDeltaRow,
@@ -57,11 +58,11 @@ export function evaluateStageGate(
     };
   }
 
-  // 3. Mastering True Peak ceiling violation (verified with 4x oversampling <= -1.20 dBTP)
-  if (stage === 'mastering' && candidateAnalysis.truePeakDbtp > -1.18) {
+  // 3. Mastering True Peak ceiling violation (verified with 4x oversampling <= unified policy ceiling)
+  if (stage === 'mastering' && candidateAnalysis.truePeakDbtp > MASTERING_QUALITY_POLICY.ceilingDbtp + 0.02) {
     return {
       accepted: false,
-      reason: `Mastering 4x True Peak tavanı aşıldı (${candidateAnalysis.truePeakDbtp.toFixed(2)} dBTP > -1.20 dBTP)`,
+      reason: `Mastering 4x True Peak tavanı aşıldı (${candidateAnalysis.truePeakDbtp.toFixed(2)} dBTP > ${MASTERING_QUALITY_POLICY.ceilingDbtp.toFixed(2)} dBTP)`,
       restoredMetric: 'True Peak (dBTP)',
       candidateAnalysis,
     };
@@ -218,7 +219,9 @@ export function runIndependentQualityAudit(
 
   // 1. Faz Korelasyonu
   const phaseDelta = Number((after.phaseCorrelation - before.phaseCorrelation).toFixed(3));
-  const phaseHealthy = after.phaseCorrelation >= 0.5 && phaseDelta >= -0.02;
+  const phaseHealthy =
+    after.phaseCorrelation >= MASTERING_QUALITY_POLICY.minPhaseCorrelation &&
+    phaseDelta >= -MASTERING_QUALITY_POLICY.maxPhaseDrop;
   const phaseWarn = after.phaseCorrelation >= 0.35 && phaseDelta >= -0.03;
   checks.push({
     id: 'qc-phase',
@@ -252,7 +255,8 @@ export function runIndependentQualityAudit(
   // 3. Frekans Dengesi (8-Band, loudness-normalized — checks 250-500 Hz dip)
   const lowMidShift = lowMidRow?.normalizedDeltaDb ?? 0;
   const beforeWasMuddy = before.bands8.lowMid250_500 - before.bands8.mid500_2k > 5.5;
-  const excessiveLowMidScoop = !beforeWasMuddy && lowMidShift < -1.1;
+  const excessiveLowMidScoop =
+    !beforeWasMuddy && lowMidShift < -MASTERING_QUALITY_POLICY.maxLowMidNormalizedLossDb;
   checks.push({
     id: 'qc-spectral',
     metric: '3. Frekans Dengesi (8 Bant · Loudness Bağımsız)',
@@ -284,39 +288,46 @@ export function runIndependentQualityAudit(
   const presenceShift = presenceRow?.normalizedDeltaDb ?? 0;
   const upperMidShift = upperMidRow?.normalizedDeltaDb ?? 0;
   const vocalHarshSpike =
-    before.vocalDetected && (presenceShift > 0.75 || upperMidShift > 0.75);
+    before.vocalDetected &&
+    (presenceShift > MASTERING_QUALITY_POLICY.maxVocalHarshRiseDb ||
+      upperMidShift > MASTERING_QUALITY_POLICY.maxVocalHarshRiseDb);
   checks.push({
     id: 'qc-vocal',
     metric: '5. Vokal Doğallığı (2–12 kHz Sertlik Kontrolü)',
     beforeValue: before.vocalDetected ? `İndeks ${before.vocalHarshnessIndexDb.toFixed(1)} dB` : 'Enstrümantal',
     afterValue: `2–6k: ${upperMidShift >= 0 ? '+' : ''}${upperMidShift.toFixed(2)} dB · 6–12k: ${presenceShift >= 0 ? '+' : ''}${presenceShift.toFixed(2)} dB`,
-    threshold: '2–6 kHz ve 6–12 kHz tonal artış ≤ +0.75 dB',
+    threshold: `2–6 kHz ve 6–12 kHz tonal artış ≤ +${MASTERING_QUALITY_POLICY.maxVocalHarshRiseDb.toFixed(2)} dB`,
     verdict: !vocalHarshSpike ? 'passed' : 'failed',
     note: vocalHarshSpike
-      ? `Vokal sertlik eşiği aşıldı: 2–6k ${upperMidShift >= 0 ? '+' : ''}${upperMidShift.toFixed(2)} dB, 6–12k ${presenceShift >= 0 ? '+' : ''}${presenceShift.toFixed(2)} dB (kabul eşiği ≤ +0.75 dB)`
+      ? `Vokal sertlik eşiği aşıldı: 2–6k ${upperMidShift >= 0 ? '+' : ''}${upperMidShift.toFixed(2)} dB, 6–12k ${presenceShift >= 0 ? '+' : ''}${presenceShift.toFixed(2)} dB (kabul eşiği ≤ +${MASTERING_QUALITY_POLICY.maxVocalHarshRiseDb.toFixed(2)} dB)`
       : 'Üst-orta ve sibilans bölgesi doğal, kulak yormayan dengede',
   });
 
   // 6. Stereo Genişliği
   const widthDelta = Number((after.stereoWidth - before.stereoWidth).toFixed(1));
-  const unnecessaryWidening = before.stereoWidth >= 24 && widthDelta > 4.5 && after.phaseCorrelation < before.phaseCorrelation;
-  const stereoFailed = unnecessaryWidening || after.stereoWidth > 85;
+  const unnecessaryWidening =
+    before.stereoWidth >= 24 &&
+    widthDelta > MASTERING_QUALITY_POLICY.maxUnnecessaryWidthGainPct &&
+    after.phaseCorrelation < before.phaseCorrelation;
+  const stereoFailed = unnecessaryWidening || after.stereoWidth > MASTERING_QUALITY_POLICY.maxStereoWidthPct;
   checks.push({
     id: 'qc-stereo',
     metric: '6. Stereo Genişliği',
     beforeValue: `%${before.stereoWidth.toFixed(1)}`,
     afterValue: `%${after.stereoWidth.toFixed(1)} (${widthDelta >= 0 ? '+' : ''}${widthDelta.toFixed(1)}%)`,
-    threshold: 'Genişlik ≤ %85 · Gereksiz artış ≤ +%4.5',
+    threshold: `Genişlik ≤ %${MASTERING_QUALITY_POLICY.maxStereoWidthPct} · Gereksiz artış ≤ +%${MASTERING_QUALITY_POLICY.maxUnnecessaryWidthGainPct}`,
     verdict: !stereoFailed ? 'passed' : 'failed',
     note: unnecessaryWidening
-      ? `Dengeli stereo alanda gereksiz genişletme tespit edildi (+${widthDelta.toFixed(1)}%, kabul eşiği ≤ +%4.5)`
-      : after.stereoWidth > 85
-        ? `Aşırı stereo genişliği (%${after.stereoWidth.toFixed(1)} > %85 kabul eşiği)`
+      ? `Dengeli stereo alanda gereksiz genişletme tespit edildi (+${widthDelta.toFixed(1)}%, kabul eşiği ≤ +%${MASTERING_QUALITY_POLICY.maxUnnecessaryWidthGainPct})`
+      : after.stereoWidth > MASTERING_QUALITY_POLICY.maxStereoWidthPct
+        ? `Aşırı stereo genişliği (%${after.stereoWidth.toFixed(1)} > %${MASTERING_QUALITY_POLICY.maxStereoWidthPct} kabul eşiği)`
         : 'Stereo sahne faz güvenliğini bozmadan doğal genişlikte tutuldu',
   });
 
   // 7. Loudness (ITU-R BS.1770-4, gereksiz artış engelli) & True Peak (4x Oversampled ≤ -1.20 dBTP)
-  const peakOk = after.truePeakDbtp <= -1.2 && after.clippedSamples <= 2;
+  const peakOk =
+    after.truePeakDbtp <= MASTERING_QUALITY_POLICY.ceilingDbtp &&
+    after.clippedSamples <= MASTERING_QUALITY_POLICY.maxClippedSamples;
   const lufsDelta = Number((after.integratedLufs - before.integratedLufs).toFixed(2));
   const unnecessaryLoudnessBoost =
     before.integratedLufs >= -15.5 && lufsDelta > 1.8 && after.integratedLufs > -12.5;
@@ -327,18 +338,20 @@ export function runIndependentQualityAudit(
     metric: '7. Loudness (ITU-R BS.1770-4) & True Peak (4x OS)',
     beforeValue: `${before.integratedLufs.toFixed(1)} LUFS · ${before.truePeakDbtp.toFixed(2)} dBTP · ${before.clippedSamples} clip`,
     afterValue: `${after.integratedLufs.toFixed(1)} LUFS · ${after.truePeakDbtp.toFixed(2)} dBTP · ${after.clippedSamples} clip`,
-    threshold: '4x TP ≤ -1.20 dBTP · Clip ≤ 2 · Hedef ~-14 LUFS (gereksiz artış yok)',
+    threshold: `4x TP ≤ ${MASTERING_QUALITY_POLICY.ceilingDbtp.toFixed(2)} dBTP · Clip ≤ ${MASTERING_QUALITY_POLICY.maxClippedSamples} · Hedef ~${MASTERING_QUALITY_POLICY.nominalTargetLufs.toFixed(0)} LUFS (gereksiz artış yok)`,
     verdict: !loudnessPeakFailed && lufsDiff <= 3.5 ? 'passed' : !loudnessPeakFailed ? 'warning' : 'failed',
     note: !peakOk
-      ? `4x True Peak / Clipping eşiği aşıldı: ölçüm ${after.truePeakDbtp.toFixed(2)} dBTP, ${after.clippedSamples} clip (kabul eşiği ≤ -1.20 dBTP, ≤ 2 clip)`
+      ? `4x True Peak / Clipping eşiği aşıldı: ölçüm ${after.truePeakDbtp.toFixed(2)} dBTP, ${after.clippedSamples} clip (kabul eşiği ≤ ${MASTERING_QUALITY_POLICY.ceilingDbtp.toFixed(2)} dBTP, ≤ ${MASTERING_QUALITY_POLICY.maxClippedSamples} clip)`
       : unnecessaryLoudnessBoost
-        ? `Gereksiz loudness artışı: ${before.integratedLufs.toFixed(1)} → ${after.integratedLufs.toFixed(1)} LUFS (+${lufsDelta.toFixed(1)} LU, kabul eşiği ~-14 LUFS / ≤ +2.2 LU)`
-        : `4x oversampled True Peak ${after.truePeakDbtp.toFixed(2)} dBTP ≤ -1.20 dBTP doğrulandı (Adaptif hedef ${targetLufs.toFixed(1)} LUFS — sadece ses artışı kalite sayılmaz)`,
+        ? `Gereksiz loudness artışı: ${before.integratedLufs.toFixed(1)} → ${after.integratedLufs.toFixed(1)} LUFS (+${lufsDelta.toFixed(1)} LU, kabul eşiği ~${MASTERING_QUALITY_POLICY.nominalTargetLufs.toFixed(0)} LUFS / ≤ +2.2 LU)`
+        : `4x oversampled True Peak ${after.truePeakDbtp.toFixed(2)} dBTP ≤ ${MASTERING_QUALITY_POLICY.ceilingDbtp.toFixed(2)} dBTP doğrulandı (Adaptif hedef ${targetLufs.toFixed(1)} LUFS — sadece ses artışı kalite sayılmaz)`,
   });
 
   // 8. Dinamik Aralık (DR koruma — DR 12.3 → DR 9.0 gibi sıkıştırmaları reddeder!)
   const drLoss = Number((before.dynamicRangeDr - after.dynamicRangeDr).toFixed(1));
-  const drPassed = after.dynamicRangeDr >= 6.5 && drLoss <= 1.8;
+  const drPassed =
+    after.dynamicRangeDr >= MASTERING_QUALITY_POLICY.minDynamicRangeDr &&
+    drLoss <= MASTERING_QUALITY_POLICY.maxDrLoss;
   const drWarn = after.dynamicRangeDr >= 5.5 && drLoss <= 2.3;
   checks.push({
     id: 'qc-dynamics',

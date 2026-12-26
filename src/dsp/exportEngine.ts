@@ -1,4 +1,5 @@
 import { clamp, resampleBuffer } from './fft';
+import { buildSharedProfilesSnapshot, MASTERING_QUALITY_POLICY } from './masteringProfiles';
 import type { FinalMasterVerification, StereoBuffer } from './types';
 
 const MAX_RIFF_DATA_BYTES = 0xfffffff0 - 44; // 32-bit RIFF WAV hard limit (~4 GB)
@@ -391,10 +392,22 @@ export function buildZipUint8Array(entries: ZipEntry[]): Uint8Array {
  * + PyInstaller source project archive so users can compile their standalone Windows 11 .EXE locally.
  */
 export function buildWindowsDesktopPackageZip(): Uint8Array {
+  const sharedSnapshot = buildSharedProfilesSnapshot();
+  const sharedProfilesJson = JSON.stringify(sharedSnapshot, null, 2);
+
   const entries: ZipEntry[] = [
     {
       path: 'quantune-desktop-win11/README.md',
-      content: `# QUANTUNE AI AUDIO ENGINEER — Windows 11 Desktop Edition (Python / PySide6)
+      content: `# QUANTUNE AI AUDIO ENGINEER — Windows 11 Desktop Source Package (Python / PySide6)
+
+> NOT: Bu arşiv hazır derlenmiş bir \`.exe\` ikili dosyası içermez. Kendi Windows 11 bilgisayarınızda
+> çalıştırabileceğiniz tam Python kaynak kodunu ve yerel PyInstaller derleme betiğini içerir.
+
+## Ortak Mastering & Kalite Politikası (Ana Motorla Birebir Eşit)
+- Tüm tür profilleri (Deep House, Afro House, Arabic Deep House, Melodic House, Organic House, Unknown / Hybrid)
+  \`app/engines/mastering_profiles.json\` tek kaynağından okunur.
+- Ortak nominal hedef: ${MASTERING_QUALITY_POLICY.nominalTargetLufs.toFixed(1)} LUFS (adaptif) · 4x Oversampled True Peak tavanı: ${MASTERING_QUALITY_POLICY.ceilingDbtp.toFixed(1)} dBTP.
+- Sabit/kör EQ uygulanmaz; başarısız QC durumunda dışa aktarım engellenir.
 
 ## Sistem Gereksinimleri (Optimize Edilmiş Hedef Donanım)
 - Windows 11 (64-bit)
@@ -415,11 +428,15 @@ python app/main.py
 pytest -v
 \`\`\`
 
-## Standalone Windows .EXE Derleme (PyInstaller)
+## Standalone Windows .EXE Derleme (PyInstaller — Windows 11 Üzerinde)
 \`\`\`powershell
 .\\build_windows_exe.ps1
 \`\`\`
 `,
+    },
+    {
+      path: 'quantune-desktop-win11/app/engines/mastering_profiles.json',
+      content: sharedProfilesJson,
     },
     {
       path: 'quantune-desktop-win11/requirements.txt',
@@ -562,27 +579,41 @@ def analyze_audio(audio: np.ndarray, sr: int) -> AnalysisReport:
     },
     {
       path: 'quantune-desktop-win11/app/engines/dsp_pipeline.py',
-      content: `"""Repair, Mixing, Genre-Aware Mastering, and Independent Quality Control + Rollback."""
+      content: `"""Repair, Mixing, Unified Adaptive Mastering, and Independent Quality Control + Rollback.
+
+Loads its profiles and quality bounds from mastering_profiles.json (generated directly
+from QUANTUNE's single source of truth) so web and desktop engines produce consistent results.
+"""
 from __future__ import annotations
+import json
+from pathlib import Path
 import numpy as np
 from scipy import signal
-from app.engines.analysis_engine import analyze_audio, AnalysisReport
+from app.engines.analysis_engine import analyze_audio, AnalysisReport, measure_true_peak_dbtp
 
+_PROFILE_PATH = Path(__file__).with_name("mastering_profiles.json")
+_SHARED_CONFIG = json.loads(_PROFILE_PATH.read_text(encoding="utf-8"))
+QUALITY_POLICY = _SHARED_CONFIG["policy"]
+GENRE_PROFILES = _SHARED_CONFIG["profiles"]
 
-GENRE_PROFILES = {
-    "Deep House": {"target_lufs": -9.5, "ceiling_dbtp": -1.0, "sub_boost_db": 1.2},
-    "Afro House": {"target_lufs": -9.2, "ceiling_dbtp": -1.0, "sub_boost_db": 1.0},
-    "Arabic Deep House": {"target_lufs": -9.8, "ceiling_dbtp": -1.0, "sub_boost_db": 1.3},
-    "Melodic House": {"target_lufs": -8.8, "ceiling_dbtp": -1.0, "sub_boost_db": 0.9},
-    "Organic House": {"target_lufs": -10.8, "ceiling_dbtp": -1.0, "sub_boost_db": 0.7},
+_LABEL_TO_ID = {
+    "Deep House": "deep-house",
+    "Afro House": "afro-house",
+    "Arabic Deep House": "arabic-deep-house",
+    "Melodic House": "melodic-house",
+    "Organic House": "organic-house",
+    "Unknown / Hybrid": "unknown-hybrid",
 }
 
 
-def apply_highpass_and_mono_low(audio: np.ndarray, sr: int) -> np.ndarray:
+def resolve_profile(genre: str) -> dict:
+    key = _LABEL_TO_ID.get(genre, genre)
+    return GENRE_PROFILES.get(key, GENRE_PROFILES["unknown-hybrid"])
+
+
+def apply_mono_low_safety(audio: np.ndarray, sr: int, crossover_hz: float = 115.0) -> np.ndarray:
     out = audio.copy()
-    sos_hp = signal.butter(2, 28.0, btype="highpass", fs=sr, output="sos")
-    out = signal.sosfilt(sos_hp, out, axis=0)
-    sos_lp = signal.butter(2, 110.0, btype="lowpass", fs=sr, output="sos")
+    sos_lp = signal.butter(2, crossover_hz, btype="lowpass", fs=sr, output="sos")
     low = signal.sosfilt(sos_lp, out, axis=0)
     low_mono = 0.5 * (low[:, 0] + low[:, 1])
     high = out - low
@@ -591,62 +622,93 @@ def apply_highpass_and_mono_low(audio: np.ndarray, sr: int) -> np.ndarray:
     return out
 
 
-def apply_true_peak_limiter(audio: np.ndarray, ceiling_dbtp: float = -1.0) -> np.ndarray:
+def apply_true_peak_limiter(audio: np.ndarray, ceiling_dbtp: float = ${MASTERING_QUALITY_POLICY.ceilingDbtp}) -> np.ndarray:
     ceiling = 10.0 ** ((ceiling_dbtp - 0.15) / 20.0)
     out = audio.copy()
     peak = np.maximum(np.abs(out[:, 0]), np.abs(out[:, 1]))
     gain = np.where(peak > ceiling, ceiling / np.maximum(peak, 1e-9), 1.0)
-    # Smooth release envelope
     for i in range(1, len(gain)):
         if gain[i] > gain[i - 1]:
             gain[i] = gain[i - 1] * 0.9992 + gain[i] * 0.0008
     out[:, 0] *= gain
     out[:, 1] *= gain
-    return np.clip(out, -ceiling, ceiling)
+    out = np.clip(out, -ceiling, ceiling)
+    # Iterative 4x oversampled True Peak verification pass matching primary TypeScript engine
+    for _ in range(3):
+        tp = measure_true_peak_dbtp(out)
+        if tp <= ceiling_dbtp - 0.04:
+            break
+        trim = 10.0 ** ((ceiling_dbtp - 0.08 - tp) / 20.0)
+        out *= trim
+    return out
 
 
 def independent_qc_check(before: AnalysisReport, after: AnalysisReport) -> tuple[bool, str]:
-    if after.true_peak_dbtp > -0.75:
-        return False, f"True Peak ceiling violated: {after.true_peak_dbtp} dBTP"
-    if after.phase_correlation < 0.05:
-        return False, f"Phase correlation collapsed: {after.phase_correlation}"
-    if after.clipped_samples > before.clipped_samples + 10:
-        return False, f"Clipping increased: {before.clipped_samples} -> {after.clipped_samples}"
+    ceiling_dbtp = float(QUALITY_POLICY["ceilingDbtp"])
+    min_phase = float(QUALITY_POLICY["minPhaseCorrelation"])
+    max_phase_drop = float(QUALITY_POLICY["maxPhaseDrop"])
+    max_clips = int(QUALITY_POLICY["maxClippedSamples"])
+
+    if after.true_peak_dbtp > ceiling_dbtp:
+        return False, f"4x True Peak ceiling violated: {after.true_peak_dbtp} dBTP > {ceiling_dbtp} dBTP"
+    if after.clipped_samples > max_clips:
+        return False, f"Clipping exceeded limit: {after.clipped_samples} > {max_clips}"
+    if after.phase_correlation < min_phase or (before.phase_correlation - after.phase_correlation) > max_phase_drop:
+        return False, f"Phase correlation degraded: {before.phase_correlation} -> {after.phase_correlation}"
+    if before.integrated_lufs >= -15.5 and (after.integrated_lufs - before.integrated_lufs) > 1.8 and after.integrated_lufs > -12.5:
+        return False, f"Unnecessary loudness inflation: {before.integrated_lufs} -> {after.integrated_lufs} LUFS"
     return True, "APPROVED"
 
 
-def run_one_click_pipeline(audio: np.ndarray, sr: int, genre: str = "Deep House") -> dict:
+def run_one_click_pipeline(audio: np.ndarray, sr: int, genre: str = "unknown-hybrid") -> dict:
     before = analyze_audio(audio, sr)
     working = audio.copy()
     rollbacks: list[str] = []
+    profile = resolve_profile(genre)
+    ceiling_dbtp = float(profile["ceiling_dbtp"])
+    target_lufs = float(profile["target_lufs"])
 
-    # 1. Repair stage
-    repaired = apply_highpass_and_mono_low(working, sr)
+    # 1. Need-driven Repair stage (zero blind filtering)
     if before.clipped_samples > 10:
-        repaired = repaired * (10.0 ** (-2.0 / 20.0))
-    working = repaired
+        working = working * (10.0 ** (-2.4 / 20.0))
+    if before.phase_correlation < 0.75:
+        working = apply_mono_low_safety(working, sr, float(profile["low_end_mono_hz"]))
 
-    # 2. Genre-aware Mastering
-    profile = GENRE_PROFILES.get(genre, GENRE_PROFILES["Deep House"])
+    # 2. Source-Adaptive Mastering (matches primary TypeScript engine policy)
     pre_master = analyze_audio(working, sr)
-    gain_db = float(np.clip(profile["target_lufs"] - pre_master.integrated_lufs, -4.0, 11.0))
-    mastered = working * (10.0 ** (gain_db / 20.0))
-    mastered = apply_true_peak_limiter(mastered, profile["ceiling_dbtp"])
+    adaptive_target = target_lufs
+    if -15.2 <= pre_master.integrated_lufs <= -12.8:
+        adaptive_target = min(adaptive_target, pre_master.integrated_lufs + 0.5)
+    elif pre_master.integrated_lufs > -12.8:
+        adaptive_target = pre_master.integrated_lufs
 
-    # 3. Independent Quality Control + Rollback
+    available_headroom = ceiling_dbtp - pre_master.true_peak_dbtp
+    max_safe_gain = available_headroom + float(QUALITY_POLICY["maxLimiterGainReductionDb"])
+    gain_db = float(np.clip(min(adaptive_target - pre_master.integrated_lufs, max_safe_gain), -4.0, 6.5))
+
+    mastered = working.copy()
+    if abs(gain_db) >= 0.15 or pre_master.true_peak_dbtp > ceiling_dbtp - 0.05:
+        if abs(gain_db) >= 0.05:
+            mastered = mastered * (10.0 ** (gain_db / 20.0))
+        mastered = apply_true_peak_limiter(mastered, ceiling_dbtp)
+
+    # 3. Independent Quality Control + Safe Rollback (blocks export if still failing)
     after = analyze_audio(mastered, sr)
     ok, msg = independent_qc_check(before, after)
     if not ok:
         rollbacks.append(msg)
-        mastered = apply_true_peak_limiter(working, -1.0)
+        mastered = apply_true_peak_limiter(audio.copy(), ceiling_dbtp)
         after = analyze_audio(mastered, sr)
+        ok, msg = independent_qc_check(before, after)
 
     return {
         "audio": mastered,
         "before": before,
         "after": after,
+        "profile": profile,
         "rollbacks": rollbacks,
-        "qc_approved": ok or len(rollbacks) > 0,
+        "qc_approved": ok,
+        "qc_message": msg,
     }
 `,
     },
@@ -683,6 +745,8 @@ class PipelineWorker(QThread):
             audio, sr = sf.read(str(ws.source_copy), dtype="float32", always_2d=True)
             self.progress.emit(65, "Analiz, Repair, Mixing, Mastering ve Bağımsız QC çalışıyor...")
             result = run_one_click_pipeline(audio, sr)
+            if not result["qc_approved"]:
+                raise RuntimeError(f"Bağımsız QC başarısız — dışa aktarım engellendi: {result['qc_message']}")
             out_wav = ws.export_dir / f"{self.source_path.stem}_QUANTUNE_24bit.wav"
             sf.write(str(out_wav), result["audio"], sr, subtype="PCM_24")
             ws.save_manifest({
@@ -796,9 +860,9 @@ def test_pipeline_fixes_clipping_and_enforces_true_peak():
     clipped = np.clip(sig, -1.0, 1.0).astype(np.float32)
     stereo = np.stack([clipped, clipped], axis=1)
 
-    res = run_one_click_pipeline(stereo, sr, genre="Deep House")
+    res = run_one_click_pipeline(stereo, sr, genre="deep-house")
     assert res["before"].clipped_samples > 0
-    assert res["after"].true_peak_dbtp <= -0.85
+    assert res["after"].true_peak_dbtp <= ${MASTERING_QUALITY_POLICY.ceilingDbtp}
     assert res["qc_approved"] is True
 `,
     },
