@@ -6,6 +6,11 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import {
+  detectServerFfmpegCapabilities,
+  generateAndVerifyRealExportFile,
+} from './src/server/ffmpegExportVerifier';
+import { isPipelineCancelledError } from './src/dsp/runtimeSafety';
 
 const PORT = Number(process.env.PORT) || 3000;
 const isProd = process.env.NODE_ENV === 'production';
@@ -172,9 +177,137 @@ async function startServer() {
     }
   );
 
+  // Stage 5/6: Real WAV (24/16-bit), MP3 (320 kbps), and FLAC (24-bit) generation + disk re-open + independent QC
+  apiRouter.post(
+    '/export-transcode-verify',
+    express.raw({ type: ['audio/wav', 'application/octet-stream'], limit: '220mb' }),
+    async (req, res) => {
+      const formatRaw = String(req.query.format || 'wav24').toLowerCase();
+      const allowedFormats = new Set(['wav24', 'wav16', 'mp3', 'flac']);
+      if (!allowedFormats.has(formatRaw)) {
+        res.status(400).json({ error: 'Desteklenmeyen format. wav24, wav16, mp3 veya flac kullanın.' });
+        return;
+      }
+
+      const srRaw = Number(req.query.sampleRate || 48000);
+      if (srRaw !== 44100 && srRaw !== 48000) {
+        res.status(400).json({ error: 'Desteklenmeyen örnekleme hızı. 44100 veya 48000 Hz kullanın.' });
+        return;
+      }
+
+      const rawBuffer = req.body;
+      if (!Buffer.isBuffer(rawBuffer) || rawBuffer.length < 44) {
+        res.status(400).json({ error: 'Geçersiz WAV verisi (< 44 bayt).' });
+        return;
+      }
+
+      const runId = String(req.query.runId || crypto.randomBytes(6).toString('hex')).replace(/[^a-zA-Z0-9_-]/g, '');
+      let sourceFileName = 'quantune_track';
+      try {
+        sourceFileName = decodeURIComponent(String(req.header('x-source-file-name') || 'quantune_track')).slice(0, 180);
+      } catch {
+        sourceFileName = 'quantune_track';
+      }
+
+      let preExportMetrics: Parameters<typeof generateAndVerifyRealExportFile>[0]['preExportMetrics'];
+      const preExportHeader = req.header('x-pre-export-metrics');
+      if (preExportHeader) {
+        try {
+          preExportMetrics = JSON.parse(decodeURIComponent(preExportHeader));
+        } catch {
+          res.status(400).json({ error: 'Geçersiz X-Pre-Export-Metrics başlığı.' });
+          return;
+        }
+      }
+
+      // Propagate client disconnect / cancellation directly into FFmpeg child process so temp files clean up immediately
+      const abortCtrl = new AbortController();
+      const onClose = () => {
+        if (!res.writableEnded) {
+          abortCtrl.abort();
+        }
+      };
+      res.on('close', onClose);
+
+      try {
+        const result = await generateAndVerifyRealExportFile({
+          inputWavBytes: rawBuffer,
+          format: formatRaw as 'wav24' | 'wav16' | 'mp3' | 'flac',
+          sampleRate: srRaw,
+          runId,
+          sourceFileName,
+          preExportMetrics,
+          signal: abortCtrl.signal,
+        });
+
+        if (abortCtrl.signal.aborted || res.writableEnded) {
+          return;
+        }
+
+        if (!result.verification.qcApproved || !result.outputBytes) {
+          res.status(422).json({
+            error:
+              result.verification.blockReason ||
+              'Yeniden açılan export dosyası bağımsız QC onayından geçemedi — dışa aktarım engellendi.',
+            verification: result.verification,
+          });
+          return;
+        }
+
+        const encodedMeta = Buffer.from(JSON.stringify(result.verification), 'utf8').toString('base64');
+        res.setHeader('Content-Type', result.verification.mimeType);
+        res.setHeader('Content-Disposition', `attachment; filename="${result.verification.fileName}"`);
+        res.setHeader('X-Quantune-Export-Verify', encodedMeta);
+        res.setHeader('Access-Control-Expose-Headers', 'X-Quantune-Export-Verify');
+        res.send(result.outputBytes);
+      } catch (err) {
+        if (isPipelineCancelledError(err) || abortCtrl.signal.aborted) {
+          if (!res.headersSent) {
+            res.status(499).json({ error: 'Dışa aktarım işlemi iptal edildi.' });
+          }
+          return;
+        }
+        if (!res.headersSent) {
+          res.status(500).json({
+            error: err instanceof Error ? err.message : 'Doğrulamalı format dışa aktarımı başarısız.',
+          });
+        }
+      } finally {
+        res.off('close', onClose);
+      }
+    }
+  );
+
   apiRouter.get('/health', (_req, res) => {
-    res.json({ ok: true, engine: 'quantune-dsp-local', ffmpeg: FFMPEG_AVAILABLE });
+    const caps = detectServerFfmpegCapabilities();
+    res.json({
+      ok: true,
+      engine: 'quantune-dsp-local',
+      ffmpeg: caps.ffmpegAvailable,
+      ffprobe: caps.ffprobeAvailable,
+      encoders: caps.encoders,
+      platform: process.platform,
+    });
   });
+
+  // Clean JSON error handling for oversized uploads (413) or malformed API payloads
+  apiRouter.use(
+    (err: { status?: number; type?: string; message?: string }, _req: express.Request, res: express.Response, next: express.NextFunction) => {
+      if (!err) {
+        next();
+        return;
+      }
+      if (err.type === 'entity.too.large' || err.status === 413) {
+        res.status(413).json({
+          error: 'WAV yükü güvenli sunucu bellek sınırını (220 MB) aşıyor — sistem kararlılığı için işlem durduruldu.',
+        });
+        return;
+      }
+      res.status(err.status || 500).json({
+        error: err.message || 'Sunucu API hatası.',
+      });
+    }
+  );
 
   app.use('/api', apiRouter);
 

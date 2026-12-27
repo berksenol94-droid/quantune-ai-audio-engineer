@@ -1,5 +1,4 @@
 import {
-  applyBiquadCopy,
   applyStereoBiquad,
   clamp,
   cloneBuffer,
@@ -9,6 +8,7 @@ import {
 import { captureModuleMetrics, runModuleWithSelectiveRollback } from './moduleGuard';
 import type {
   AnalysisReport,
+  MasteringDecisionPlan,
   ModuleExecutionLog,
   RepairResult,
   RollbackEvent,
@@ -48,6 +48,23 @@ function repairClippedChannel(ch: Float32Array, threshold = 0.992): number {
   return repairedRuns;
 }
 
+function countClicksReadOnly(ch: Float32Array): number {
+  let clicks = 0;
+  const n = ch.length;
+  for (let i = 2; i < n - 2; i++) {
+    const localAvg = 0.25 * (ch[i - 2] + ch[i - 1] + ch[i + 1] + ch[i + 2]);
+    const localSpan =
+      0.25 *
+      (Math.abs(ch[i - 1] - ch[i - 2]) +
+        Math.abs(ch[i + 2] - ch[i + 1]) +
+        Math.abs(ch[i + 1] - ch[i - 1]));
+    if (Math.abs(ch[i] - localAvg) > Math.max(0.28, localSpan * 6.5)) {
+      clicks++;
+    }
+  }
+  return clicks;
+}
+
 function repairClicks(ch: Float32Array): number {
   let clicksFixed = 0;
   const n = ch.length;
@@ -71,40 +88,79 @@ function applySplitBandDynamicAttenuation(
   centerHz: number,
   q: number,
   thresholdLinear: number,
-  maxCutDb: number
+  maxCutDb: number,
+  adaptiveHeadroomDb?: number
 ): void {
   const bp = designBiquad('bandpass', buf.sampleRate, centerHz, q, 0);
-  const bandL = applyBiquadCopy(buf.left, bp);
-  const bandR = applyBiquadCopy(buf.right, bp);
+  const { b0, b1, b2, a1, a2 } = bp;
+  const len = buf.left.length;
+
+  // Level-adaptive threshold anchored to actual band RMS (streamed in O(1) memory)
+  let effectiveThreshold = thresholdLinear;
+  if (typeof adaptiveHeadroomDb === 'number' && Number.isFinite(adaptiveHeadroomDb)) {
+    let bandSq = 0;
+    let x1L = 0, x2L = 0, y1L = 0, y2L = 0;
+    let x1R = 0, x2R = 0, y1R = 0, y2R = 0;
+    for (let i = 0; i < len; i++) {
+      const xL = buf.left[i];
+      const yL = Math.fround(b0 * xL + b1 * x1L + b2 * x2L - a1 * y1L - a2 * y2L);
+      x2L = x1L; x1L = xL; y2L = y1L; y1L = yL;
+
+      const xR = buf.right[i];
+      const yR = Math.fround(b0 * xR + b1 * x1R + b2 * x2R - a1 * y1R - a2 * y2R);
+      x2R = x1R; x1R = xR; y2R = y1R; y1R = yR;
+
+      bandSq += yL * yL + yR * yR;
+    }
+    const bandRms = Math.sqrt(bandSq / Math.max(1, 2 * len));
+    effectiveThreshold = clamp(bandRms * dbToLinear(adaptiveHeadroomDb), 0.0025, 0.25);
+  }
 
   const attack = Math.exp(-1 / (buf.sampleRate * 0.004));
   const release = Math.exp(-1 / (buf.sampleRate * 0.045));
   const maxReduction = 1 - dbToLinear(-Math.abs(maxCutDb));
 
   let env = 0;
-  for (let i = 0; i < buf.left.length; i++) {
-    const det = Math.max(Math.abs(bandL[i]), Math.abs(bandR[i]));
+  let x1L = 0, x2L = 0, y1L = 0, y2L = 0;
+  let x1R = 0, x2R = 0, y1R = 0, y2R = 0;
+  for (let i = 0; i < len; i++) {
+    const xL = buf.left[i];
+    const yL = Math.fround(b0 * xL + b1 * x1L + b2 * x2L - a1 * y1L - a2 * y2L);
+    x2L = x1L; x1L = xL; y2L = y1L; y1L = yL;
+
+    const xR = buf.right[i];
+    const yR = Math.fround(b0 * xR + b1 * x1R + b2 * x2R - a1 * y1R - a2 * y2R);
+    x2R = x1R; x1R = xR; y2R = y1R; y1R = yR;
+
+    const det = Math.max(Math.abs(yL), Math.abs(yR));
     env = det > env ? attack * env + (1 - attack) * det : release * env + (1 - release) * det;
-    if (env > thresholdLinear) {
-      const over = clamp((env - thresholdLinear) / Math.max(0.02, thresholdLinear * 2.5), 0, 1);
+    if (env > effectiveThreshold) {
+      const over = clamp((env - effectiveThreshold) / Math.max(0.004, effectiveThreshold * 2.2), 0, 1);
       const cut = over * maxReduction;
-      buf.left[i] -= bandL[i] * cut;
-      buf.right[i] -= bandR[i] * cut;
+      buf.left[i] = xL - yL * cut;
+      buf.right[i] = xR - yR * cut;
     }
   }
 }
 
 export function monoMakerBelowHz(buf: StereoBuffer, crossoverHz: number): void {
   const lp = designBiquad('lowpass', buf.sampleRate, crossoverHz, 0.7071, 0);
-  const lowL = applyBiquadCopy(buf.left, lp);
-  const lowR = applyBiquadCopy(buf.right, lp);
+  const { b0, b1, b2, a1, a2 } = lp;
+  let x1L = 0, x2L = 0, y1L = 0, y2L = 0;
+  let x1R = 0, x2R = 0, y1R = 0, y2R = 0;
 
   for (let i = 0; i < buf.left.length; i++) {
-    const lowMono = 0.5 * (lowL[i] + lowR[i]);
-    const highL = buf.left[i] - lowL[i];
-    const highR = buf.right[i] - lowR[i];
-    buf.left[i] = lowMono + highL;
-    buf.right[i] = lowMono + highR;
+    const xL = buf.left[i];
+    const lowL = Math.fround(b0 * xL + b1 * x1L + b2 * x2L - a1 * y1L - a2 * y2L);
+    x2L = x1L; x1L = xL; y2L = y1L; y1L = lowL;
+
+    const xR = buf.right[i];
+    const lowR = Math.fround(b0 * xR + b1 * x1R + b2 * x2R - a1 * y1R - a2 * y2R);
+    x2R = x1R; x1R = xR; y2R = y1R; y1R = lowR;
+
+    const lowMono = 0.5 * (lowL + lowR);
+    buf.left[i] = lowMono + (xL - lowL);
+    buf.right[i] = lowMono + (xR - lowR);
   }
 }
 
@@ -118,7 +174,8 @@ export function runRepairEngine(
   source: StereoBuffer,
   initialAnalysis: AnalysisReport,
   disabledModules?: Set<string>,
-  strictRollback = true
+  strictRollback = true,
+  decisionPlan?: MasteringDecisionPlan | null
 ): RepairResult {
   let currentBuf = cloneBuffer(source);
   let currentAnalysis = initialAnalysis;
@@ -224,11 +281,11 @@ export function runRepairEngine(
     pushBypass('de-clip', 'De-Clip', 'Clipping eşik altında — işlem atlandı');
   }
 
-  // 2. De-Click
+  // 2. De-Click (zero-allocation read-only scan before running guarded module)
   if (isEnabled('de-click')) {
-    const testBuf = cloneBuffer(currentBuf);
-    const totalClicks = repairClicks(testBuf.left) + repairClicks(testBuf.right);
+    const totalClicks = countClicksReadOnly(currentBuf.left) + countClicksReadOnly(currentBuf.right);
     if (totalClicks > 0) {
+      let repairedCount = totalClicks;
       runGuarded(
         'de-click',
         'De-Click',
@@ -236,10 +293,12 @@ export function runRepairEngine(
         'Adaptif komşuluk interpolasyonu',
         `${totalClicks} impuls temizlendi`,
         (draft) => {
-          repairClicks(draft.left);
-          repairClicks(draft.right);
+          repairedCount = repairClicks(draft.left) + repairClicks(draft.right);
         }
       );
+      if (repairedCount > 0 && modules[modules.length - 1]?.active) {
+        modules[modules.length - 1].impactSummary = `${repairedCount} impuls temizlendi`;
+      }
     } else {
       pushBypass('de-click', 'De-Click', 'Ani impuls/tık tespit edilmedi');
     }
@@ -419,40 +478,50 @@ export function runRepairEngine(
     pushBypass('dynamic-eq', 'Dynamic EQ', 'Dinamik bant taşması tespit edilmedi');
   }
 
-  // 9. De-Esser (6–10 kHz sibilance protection)
+  // 9. De-Esser (5–10 kHz level-adaptive sibilance protection driven by Decision Plan)
   const sibilanceExcess = currentAnalysis.bands8.presence6k_12k - currentAnalysis.bands8.mid500_2k;
-  const needsDeEss = sibilanceExcess > -2.5;
+  const planDeEss = decisionPlan?.dspOverrides.deEsser;
+  const needsDeEss = planDeEss ? planDeEss.enabled : sibilanceExcess > -2.5;
   if (needsDeEss && isEnabled('de-esser')) {
+    const centerHz = planDeEss?.centerHz ?? currentAnalysis.intelligence?.sibilance.peakSibilanceHz ?? 7000;
+    const q = planDeEss?.q ?? 2.2;
+    const maxCutDb = planDeEss?.maxCutDb ?? 3.5;
+    const adaptiveHeadroomDb = planDeEss?.adaptiveHeadroomDb ?? 3.2;
     runGuarded(
       'de-esser',
       'De-Esser',
-      `6–12 kHz sibilans / parlaklık eşik üstünde (${sibilanceExcess.toFixed(1)} dB)`,
-      '7.0 kHz Split-Band · Maks -4.0 dB',
-      'Sert "S" ve hi-hat parlamaları yumuşatıldı',
+      planDeEss?.reason ?? `6–12 kHz sibilans / parlaklık eşik üstünde (${sibilanceExcess.toFixed(1)} dB)`,
+      `${(centerHz / 1000).toFixed(1)} kHz Seviye-Adaptif Split-Band · Q=${q.toFixed(1)} · Maks -${maxCutDb.toFixed(1)} dB`,
+      'Parçanın seviyesine uyarlanan dinamik eşikle sert "S" ve hi-hat parlamaları yumuşatıldı',
       (draft) => {
-        applySplitBandDynamicAttenuation(draft, 7000, 2.2, 0.055, 4.0);
+        applySplitBandDynamicAttenuation(draft, centerHz, q, 0.04, maxCutDb, adaptiveHeadroomDb);
       }
     );
   } else {
-    pushBypass('de-esser', 'De-Esser', '6–12 kHz sibilans seviyesi doğal aralıkta');
+    pushBypass('de-esser', 'De-Esser', planDeEss?.reason ?? '5–9 kHz sibilans seviyesi doğal aralıkta');
   }
 
-  // 10. De-Harshing (2.5–5.5 kHz)
+  // 10. De-Harshing (2.5–5.5 kHz level-adaptive control)
   const upperMidExcess = currentAnalysis.bands8.upperMid2k_6k - currentAnalysis.bands8.mid500_2k;
-  const needsDeHarsh = upperMidExcess > 1.2;
+  const planDeHarsh = decisionPlan?.dspOverrides.deHarsher;
+  const needsDeHarsh = planDeHarsh ? planDeHarsh.enabled : upperMidExcess > 1.2;
   if (needsDeHarsh && isEnabled('de-harshing')) {
+    const centerHz = planDeHarsh?.centerHz ?? 3600;
+    const q = planDeHarsh?.q ?? 1.8;
+    const maxCutDb = planDeHarsh?.maxCutDb ?? 2.8;
+    const adaptiveHeadroomDb = planDeHarsh?.adaptiveHeadroomDb ?? 3.6;
     runGuarded(
       'de-harshing',
       'De-Harshing',
-      `2–6 kHz üst-orta bölgede kulak yorucu sertlik mevcut (+${upperMidExcess.toFixed(1)} dB)`,
-      '3.6 kHz Dinamik Bastırma · Maks -3.0 dB',
+      planDeHarsh?.reason ?? `2–6 kHz üst-orta bölgede kulak yorucu sertlik mevcut (+${upperMidExcess.toFixed(1)} dB)`,
+      `${(centerHz / 1000).toFixed(1)} kHz Seviye-Adaptif Dinamik Bastırma · Maks -${maxCutDb.toFixed(1)} dB`,
       'Üst-orta kulak yorgunluğu azaltıldı',
       (draft) => {
-        applySplitBandDynamicAttenuation(draft, 3600, 1.8, 0.07, 3.0);
+        applySplitBandDynamicAttenuation(draft, centerHz, q, 0.05, maxCutDb, adaptiveHeadroomDb);
       }
     );
   } else {
-    pushBypass('de-harshing', 'De-Harshing', '2–6 kHz üst-orta bölgesi doğal ve dengeli');
+    pushBypass('de-harshing', 'De-Harshing', planDeHarsh?.reason ?? '2–6 kHz üst-orta bölgesi doğal ve dengeli');
   }
 
   // 11. Noise Reduction
@@ -484,15 +553,24 @@ export function runRepairEngine(
     pushBypass('noise-reduction', 'Noise Reduction', `Dip gürültüsü temiz (${currentAnalysis.noiseFloorDb.toFixed(1)} dB)`);
   }
 
-  // 12. Transient Repair
-  const needsTransientRepair = currentAnalysis.transientPunchScore < 50 || currentAnalysis.crestFactorDb < 7.2;
-  if (needsTransientRepair && isEnabled('transient-repair')) {
+  // 12. Transient Repair / Control (Enhance weak attacks OR gently tame extreme spikes)
+  const planTransient = decisionPlan?.dspOverrides.transientControl;
+  const needsTransientRepair = planTransient
+    ? planTransient.enabled
+    : currentAnalysis.transientPunchScore < 50 || currentAnalysis.crestFactorDb < 7.2;
+  const transientMode = planTransient?.mode ?? (needsTransientRepair ? 'enhance' : 'bypass');
+  const transientStrength = planTransient?.strength ?? 0.2;
+  if (needsTransientRepair && transientMode !== 'bypass' && isEnabled('transient-repair')) {
     runGuarded(
       'transient-repair',
       'Transient Repair',
-      `Zayıf transient saldırısı (Punch ${currentAnalysis.transientPunchScore}/100)`,
-      'Attack kurtarma +1.6 dB · Fast/Slow zarf ayrımı',
-      'Kick ve perküsyon vuruş netliği geri kazandırıldı',
+      planTransient?.reason ?? `Zayıf transient saldırısı (Punch ${currentAnalysis.transientPunchScore}/100)`,
+      transientMode === 'enhance'
+        ? `Attack kurtarma · Güç ${(transientStrength * 100).toFixed(0)}% · Fast/Slow zarf`
+        : `Aşırı tepe yumuşatma · Güç ${(transientStrength * 100).toFixed(0)}% · Fast/Slow zarf`,
+      transientMode === 'enhance'
+        ? 'Kick ve perküsyon vuruş netliği geri kazandırıldı'
+        : 'Sivri perküsyon tepeleri dinamik aralığı bozmadan yumuşatıldı',
       (draft) => {
         let fastEnv = 0;
         let slowEnv = 0;
@@ -503,14 +581,21 @@ export function runRepairEngine(
           fastEnv = fCoeff * fastEnv + (1 - fCoeff) * mag;
           slowEnv = sCoeff * slowEnv + (1 - sCoeff) * mag;
           const diff = Math.max(0, fastEnv - slowEnv);
-          const boost = 1 + clamp(diff * 1.9, 0, 0.2);
-          draft.left[i] *= boost;
-          draft.right[i] *= boost;
+          const gain =
+            transientMode === 'enhance'
+              ? 1 + clamp(diff * 1.9, 0, transientStrength)
+              : 1 - clamp(diff * 1.4, 0, transientStrength);
+          draft.left[i] *= gain;
+          draft.right[i] *= gain;
         }
       }
     );
   } else {
-    pushBypass('transient-repair', 'Transient Repair', `Transient yapısı sağlıklı (${currentAnalysis.transientPunchScore}/100)`);
+    pushBypass(
+      'transient-repair',
+      'Transient Repair',
+      planTransient?.reason ?? `Transient yapısı sağlıklı (${currentAnalysis.transientPunchScore}/100)`
+    );
   }
 
   // 13. Distortion Reduction
@@ -543,17 +628,15 @@ export function runRepairEngine(
       'Mid kanal 2.4 kHz +1.0 dB · Q=1.1 (Sertlik Korumalı)',
       'Vokal doğallığını bozmadan anlaşılırlık desteklendi',
       (draft) => {
-        const presence = designBiquad('peaking', draft.sampleRate, 2400, 1.1, 1.0);
-        const mid = new Float32Array(draft.left.length);
-        const side = new Float32Array(draft.left.length);
+        const { b0, b1, b2, a1, a2 } = designBiquad('peaking', draft.sampleRate, 2400, 1.1, 1.0);
+        let x1 = 0, x2 = 0, y1 = 0, y2 = 0;
         for (let i = 0; i < draft.left.length; i++) {
-          mid[i] = 0.5 * (draft.left[i] + draft.right[i]);
-          side[i] = 0.5 * (draft.left[i] - draft.right[i]);
-        }
-        const midEnhanced = applyBiquadCopy(mid, presence);
-        for (let i = 0; i < draft.left.length; i++) {
-          draft.left[i] = midEnhanced[i] + side[i];
-          draft.right[i] = midEnhanced[i] - side[i];
+          const mid = Math.fround(0.5 * (draft.left[i] + draft.right[i]));
+          const side = Math.fround(0.5 * (draft.left[i] - draft.right[i]));
+          const midEnh = Math.fround(b0 * mid + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2);
+          x2 = x1; x1 = mid; y2 = y1; y1 = midEnh;
+          draft.left[i] = midEnh + side;
+          draft.right[i] = midEnh - side;
         }
       }
     );

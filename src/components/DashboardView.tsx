@@ -1,7 +1,8 @@
-import React, { useRef } from 'react';
+import React, { useRef, useState } from 'react';
 import {
   CheckCircle2,
   Download,
+  FileAudio,
   Pause,
   Play,
   RotateCcw,
@@ -12,7 +13,6 @@ import {
   Zap,
 } from 'lucide-react';
 import type { ABMode } from '../dsp/audioPlayer';
-import { DEMO_TRACK_PRESETS } from '../dsp/synthesizer';
 import type {
   AnalysisReport,
   PipelineStep,
@@ -25,8 +25,10 @@ interface DashboardViewProps {
   fileName: string | null;
   sourceFormat: string;
   sourceOrigin: 'user' | 'synthetic';
+  sourceSha256: string | null;
   sourceBuffer: StereoBuffer | null;
   processedBuffer: StereoBuffer | null;
+  hasReference: boolean;
   previewAnalysis: AnalysisReport | null;
   session: ProjectSession | null;
   pipelineSteps: PipelineStep[];
@@ -37,8 +39,8 @@ interface DashboardViewProps {
   currentTime: number;
   exportBusy: string | null;
   onFileUpload: (file: File) => void;
-  onSelectDemo: (presetId: string) => void;
   onRunPipeline: () => void;
+  onCancelPipeline?: () => void;
   onTogglePlay: () => void;
   onSetAbMode: (mode: ABMode) => void;
   onToggleLoudnessMatched: () => void;
@@ -53,8 +55,10 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   fileName,
   sourceFormat,
   sourceOrigin,
+  sourceSha256,
   sourceBuffer,
   processedBuffer,
+  hasReference,
   previewAnalysis,
   session,
   pipelineSteps,
@@ -65,8 +69,8 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   currentTime,
   exportBusy,
   onFileUpload,
-  onSelectDemo,
   onRunPipeline,
+  onCancelPipeline,
   onTogglePlay,
   onSetAbMode,
   onToggleLoudnessMatched,
@@ -77,6 +81,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   onOpenSection,
 }) => {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const [isDragOver, setIsDragOver] = useState(false);
   const doneSteps = pipelineSteps.filter((s) => s.status === 'done' || s.status === 'rolled_back').length;
   const progressPct = Math.round((doneSteps / Math.max(1, pipelineSteps.length)) * 100);
   const activeStep = pipelineSteps.find((s) => s.status === 'running');
@@ -90,90 +95,190 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     return `${m}:${s.toString().padStart(2, '0')}`;
   };
 
+  const handleDropFile = (e: React.DragEvent<HTMLElement>) => {
+    e.preventDefault();
+    setIsDragOver(false);
+    if (isProcessing) return;
+    const file = e.dataTransfer.files?.[0];
+    if (file) onFileUpload(file);
+  };
+
   return (
     <div className="space-y-6">
       {/* Hero Action Row: Audio Import + One-Click ANALYZE & IMPROVE */}
       <section className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch">
-        <div className="lg:col-span-7 bg-[#131720] border border-[#262D3D] rounded-lg p-6 flex flex-col justify-between gap-5">
+        <div className="lg:col-span-7 bg-[#131720] border border-[#262D3D] rounded-lg p-6 lg:p-7 flex flex-col justify-between gap-6">
           <div>
-            <p className="text-xs font-medium text-[#94A3B8] mb-1.5">
+            <p className="text-xs font-medium text-[#94A3B8] mb-2">
               Tek Tıkla Otomatik Ses Mühendisliği · Non-Destructive SHA-256 Çalışma Alanı
             </p>
-            <h1 className="text-2xl lg:text-3xl font-semibold text-[#F8FAFC] tracking-tight">
+            <h1 className="text-2xl lg:text-[28px] font-semibold text-[#F8FAFC] tracking-tight leading-snug">
               Müziğinizi yükleyin, profesyonel analiz ve mastering zincirini tek tuşla başlatın.
             </h1>
-            <p className="text-sm text-[#94A3B8] mt-2 max-w-2xl leading-relaxed">
-              Sistem parçanızı 24 teknik ölçütle tarar, yalnızca gereken onarımları uygular, türüne özel mixing ve mastering gerçekleştirir, bağımsız kalite kontrol onayından sonra nihai WAV / MP3 / FLAC çıktılarını üretir.
+            <p className="text-sm text-[#94A3B8] mt-2.5 max-w-2xl leading-relaxed">
+              Parçanız 24 teknik ölçütle taranır, yalnızca gereken onarımlar uygulanır, türüne özel mixing ve mastering sonrası bağımsız kalite kontrol onayıyla final WAV / MP3 / FLAC çıktılarınız hazırlanır.
             </p>
           </div>
 
-          <div className="flex flex-wrap items-center gap-3 pt-1">
-            <input
-              ref={fileInputRef}
-              type="file"
-              accept=".wav,.mp3,.flac,audio/*"
-              className="hidden"
-              onChange={(e) => {
-                const file = e.target.files?.[0];
-                if (file) onFileUpload(file);
-                e.target.value = '';
-              }}
-            />
-            <button
-              type="button"
-              onClick={onRunPipeline}
-              disabled={!sourceBuffer || isProcessing}
-              className="inline-flex items-center justify-center gap-2.5 px-6 py-3.5 rounded-md bg-[#F59E0B] hover:bg-[#D97706] disabled:bg-[#2A3142] disabled:text-[#64748B] text-[#0B0D11] font-display font-semibold text-sm tracking-wide transition-colors cursor-pointer whitespace-nowrap shrink-0"
-            >
-              <Zap className="w-4 h-4" />
-              {isProcessing ? 'İŞLENİYOR…' : 'ANALYZE & IMPROVE'}
-            </button>
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept=".wav,.mp3,.flac,audio/*"
+            aria-label="Ses dosyası seç (WAV, MP3 veya FLAC)"
+            className="hidden"
+            onChange={(e) => {
+              const file = e.target.files?.[0];
+              if (file) onFileUpload(file);
+              e.target.value = '';
+            }}
+          />
 
+          {/* Clean Drag & Drop Upload Zone or Active Source Summary */}
+          {!sourceBuffer ? (
             <button
               type="button"
-              onClick={() => fileInputRef.current?.click()}
               disabled={isProcessing}
-              className="inline-flex items-center gap-2 px-4 py-3.5 rounded-md bg-[#1B2230] hover:bg-[#242D3F] border border-[#303A4F] text-[#E6EAF2] text-sm font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0"
+              onClick={() => fileInputRef.current?.click()}
+              onDragOver={(e) => {
+                e.preventDefault();
+                if (!isProcessing) setIsDragOver(true);
+              }}
+              onDragLeave={() => setIsDragOver(false)}
+              onDrop={handleDropFile}
+              className={`w-full rounded-lg border border-dashed px-6 py-9 text-center transition-colors cursor-pointer disabled:opacity-50 ${
+                isDragOver
+                  ? 'bg-[#1A2130] border-[#F59E0B]'
+                  : 'bg-[#0E1118] border-[#2E384E] hover:border-[#F59E0B]/70 hover:bg-[#111520]'
+              }`}
             >
-              <Upload className="w-4 h-4 text-[#94A3B8]" />
-              Ses Dosyası Yükle (WAV / MP3 / FLAC)
-            </button>
-          </div>
-
-          {/* Quick synthetic test tracks — strictly for testing, user audio always runs directly */}
-          <div className="border-t border-[#202736] pt-4">
-            <div className="flex items-center justify-between mb-2.5">
-              <span className="text-xs font-medium text-[#94A3B8]">
-                Sentetik Test Parçaları (Yalnızca Test Amaçlı · Kendi Dosyanızı Yukarıdan Yükleyin)
+              <span className="mx-auto mb-3.5 inline-flex items-center justify-center w-11 h-11 rounded-md bg-[#161C28] border border-[#273044] text-[#F59E0B]">
+                <Upload className="w-5 h-5" />
               </span>
+              <span className="block text-sm font-semibold text-[#F8FAFC]">
+                Ses dosyanızı buraya sürükleyin veya bilgisayarınızdan seçin
+              </span>
+              <span className="block text-xs text-[#8B97AD] mt-1.5">
+                WAV · MP3 · FLAC · Orijinal dosyanız değiştirilmez, yerel SHA-256 doğrulamalı izole tamponda işlenir
+              </span>
+            </button>
+          ) : (
+            <div
+              onDragOver={(e) => {
+                e.preventDefault();
+                if (!isProcessing) setIsDragOver(true);
+              }}
+              onDragLeave={() => setIsDragOver(false)}
+              onDrop={handleDropFile}
+              className={`rounded-lg border px-5 py-4 space-y-4 transition-colors ${
+                isDragOver
+                  ? 'bg-[#1A2130] border-[#F59E0B]'
+                  : 'bg-[#0E1118] border-[#252D3E]'
+              }`}
+            >
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-center gap-3 min-w-0">
+                  <div className="w-10 h-10 rounded-md bg-[#161C28] border border-[#273044] flex items-center justify-center text-[#F59E0B] shrink-0">
+                    <FileAudio className="w-5 h-5" />
+                  </div>
+                  <div className="min-w-0">
+                    <div className="text-sm font-semibold text-[#F8FAFC] truncate">{fileName}</div>
+                    <div className="text-xs text-[#8B97AD] font-mono-tabular mt-0.5">
+                      {sourceFormat.toUpperCase()} · {(sourceBuffer.sampleRate / 1000).toFixed(1)} kHz Stereo ·{' '}
+                      {sourceBuffer.duration.toFixed(1)} sn
+                      {sourceSha256 && ` · SHA-256 ${sourceSha256.slice(0, 10)}…`}
+                    </div>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  disabled={isProcessing}
+                  onClick={() => fileInputRef.current?.click()}
+                  className="text-xs font-medium text-[#94A3B8] hover:text-[#F8FAFC] underline-offset-4 hover:underline whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-40"
+                >
+                  Dosyayı Değiştir
+                </button>
+              </div>
+
+              {before && (
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-3 border-t border-[#1D2434] text-xs">
+                  <div>
+                    <div className="text-[#6B778D]">Tür &amp; Tempo</div>
+                    <div className="text-[#E6EAF2] font-medium mt-0.5 truncate">
+                      {before.genreLabel} · {before.bpm} BPM · {before.musicalKey}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-[#6B778D]">Giriş Seviyesi</div>
+                    <div className="text-[#E6EAF2] font-mono-tabular mt-0.5">
+                      {before.integratedLufs.toFixed(1)} LUFS · {before.truePeakDbtp.toFixed(2)} dBTP
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-[#6B778D]">Ön Tarama</div>
+                    <div className="text-[#E6EAF2] mt-0.5">
+                      {session
+                        ? session.qcReport.overallStatus
+                        : `${before.issues.length} teknik bulgu tespit edildi`}
+                    </div>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Primary 2-Step Action Bar: Upload -> Analyze & Improve */}
+          <div className="space-y-3 pt-1">
+            <div className="flex flex-wrap items-center gap-3">
               <button
                 type="button"
-                onClick={() => onOpenSection('import')}
-                className="text-xs text-[#F59E0B] hover:underline whitespace-nowrap shrink-0 cursor-pointer"
+                onClick={() => fileInputRef.current?.click()}
+                disabled={isProcessing}
+                className={`inline-flex items-center justify-center gap-2 px-5 py-3.5 rounded-md text-sm font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-50 ${
+                  !sourceBuffer
+                    ? 'bg-[#F59E0B] hover:bg-[#D97706] text-[#0B0D11] font-semibold'
+                    : 'bg-[#1B2230] hover:bg-[#242D3F] border border-[#303A4F] text-[#E6EAF2]'
+                }`}
               >
-                Multitrack / Detaylı Yükleme
+                <Upload className={`w-4 h-4 ${!sourceBuffer ? 'text-[#0B0D11]' : 'text-[#94A3B8]'}`} />
+                {sourceBuffer ? 'Farklı Dosya Yükle' : 'Ses Dosyası Yükle (WAV / MP3 / FLAC)'}
               </button>
+
+              <button
+                type="button"
+                onClick={onRunPipeline}
+                disabled={!sourceBuffer || isProcessing}
+                className={`inline-flex items-center justify-center gap-2.5 px-6 py-3.5 rounded-md font-display font-semibold text-sm tracking-wide transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                  sourceBuffer
+                    ? 'bg-[#F59E0B] hover:bg-[#D97706] disabled:bg-[#2A3142] disabled:text-[#64748B] text-[#0B0D11]'
+                    : 'bg-[#1B212E] border border-[#262D3D] text-[#64748B] cursor-not-allowed'
+                }`}
+              >
+                <Zap className="w-4 h-4" />
+                {isProcessing ? 'İŞLENİYOR…' : 'ANALYZE & IMPROVE'}
+              </button>
+              {isProcessing && onCancelPipeline && (
+                <button
+                  type="button"
+                  onClick={onCancelPipeline}
+                  className="inline-flex items-center justify-center gap-1.5 px-4 py-3.5 rounded-md bg-[#1B2230] hover:bg-[#DC2626]/20 border border-[#DC2626]/50 text-[#FECACA] text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#F59E0B]"
+                >
+                  İptal Et
+                </button>
+              )}
             </div>
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-              {DEMO_TRACK_PRESETS.map((preset) => {
-                const isSelected = fileName === `${preset.title}.wav`;
-                return (
-                  <button
-                    key={preset.id}
-                    type="button"
-                    disabled={isProcessing}
-                    onClick={() => onSelectDemo(preset.id)}
-                    className={`text-left px-3 py-2.5 rounded-md border transition-colors cursor-pointer ${
-                      isSelected
-                        ? 'bg-[#1D2434] border-[#F59E0B] text-[#F8FAFC]'
-                        : 'bg-[#0E1118] border-[#222938] hover:border-[#364157] text-[#CBD5E1]'
-                    }`}
-                  >
-                    <div className="text-xs font-semibold truncate">{preset.title}</div>
-                    <div className="text-[11px] text-[#8B97AD] truncate mt-0.5">{preset.subtitle}</div>
-                  </button>
-                );
-              })}
+
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-[#6B778D]">
+              <span className={sourceBuffer ? 'text-[#16A34A] font-medium' : 'text-[#CBD5E1] font-medium'}>
+                1. Ses Dosyasını Yükle
+              </span>
+              <span aria-hidden="true">→</span>
+              <span className={session ? 'text-[#16A34A] font-medium' : sourceBuffer ? 'text-[#F59E0B] font-medium' : ''}>
+                2. Analyze &amp; Improve
+              </span>
+              <span aria-hidden="true">→</span>
+              <span className={session?.qcReport.approved ? 'text-[#CBD5E1] font-medium' : ''}>
+                3. QC Onaylı Dışa Aktarım
+              </span>
             </div>
           </div>
         </div>
@@ -199,8 +304,8 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                 : session
                   ? `Tamamlandı (${(session.totalProcessingMs / 1000).toFixed(2)} sn) · ${session.qcReport.overallStatus}`
                   : sourceBuffer
-                    ? `Hazır (${sourceOrigin === 'user' ? 'Kullanıcı Dosyası' : 'Sentetik Test Sinyali'}): ${fileName} (${sourceFormat.toUpperCase()} · ${(sourceBuffer.sampleRate / 1000).toFixed(1)} kHz)`
-                    : 'Başlamak için bir ses dosyası yükleyin veya test parçası seçin.'}
+                    ? `Hazır (${sourceOrigin === 'user' ? 'Kullanıcı Dosyası' : 'Diagnostic Test Sinyali'}): ${fileName} (${sourceFormat.toUpperCase()} · ${(sourceBuffer.sampleRate / 1000).toFixed(1)} kHz)`
+                    : 'Başlamak için bir ses dosyası yükleyin.'}
             </p>
 
             <ol className="space-y-0.5">
@@ -368,6 +473,18 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
               >
                 B · İşlenmiş Master
               </button>
+              <button
+                type="button"
+                onClick={() => onSetAbMode('reference')}
+                disabled={!hasReference}
+                className={`px-3 py-1.5 text-xs font-medium rounded transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                  abMode === 'reference' && hasReference
+                    ? 'bg-[#38BDF8] text-[#0B0D11] font-semibold'
+                    : 'text-[#8B97AD] hover:text-[#E6EAF2] disabled:opacity-40'
+                }`}
+              >
+                C · Referans
+              </button>
             </div>
 
             <button
@@ -396,11 +513,21 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         <div className="grid grid-cols-1 xl:grid-cols-12 gap-5">
           <div className="xl:col-span-7 space-y-2">
             <div className="flex items-center justify-between text-xs text-[#8B97AD]">
-              <span>Dalga Formu ({abMode === 'processed' && processedBuffer ? 'İşlenmiş Master' : 'Orijinal Sinyal'})</span>
+              <span>
+                Dalga Formu (
+                {abMode === 'processed' && processedBuffer
+                  ? 'İşlenmiş Master'
+                  : abMode === 'reference' && hasReference
+                    ? 'Referans Dinleme Aktif'
+                    : 'Orijinal Sinyal'}
+                )
+              </span>
               <span>
                 {abMode === 'processed' && processedBuffer
                   ? 'Amber: Master · Gri: Orijinal referans'
-                  : 'Kırmızı çizgiler = Dijital clipping'}
+                  : abMode === 'reference' && hasReference
+                    ? 'C · Referans sesi monitör çıkışında'
+                    : 'Kırmızı çizgiler = Dijital clipping'}
               </span>
             </div>
             <WaveformCanvas
@@ -410,6 +537,8 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
               currentTime={currentTime}
               duration={sourceBuffer?.duration ?? 0}
               onSeek={onSeek}
+              problemSegments={before?.problemSegments}
+              heightClass="h-40"
             />
           </div>
 
@@ -439,20 +568,36 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             </h2>
             <p className="text-xs text-[#8B97AD] mt-0.5">
               {session
-                ? `${session.beforeAnalysis.genreLabel} (%${session.beforeAnalysis.genreConfidence}) · Profil: ${session.masteringProfile.name} · ${session.beforeAnalysis.bpm} BPM · ${session.beforeAnalysis.musicalKey} · Karakter Koruma %${session.characterPreservationPct}`
+                ? `${session.beforeAnalysis.genreLabel}${session.beforeAnalysis.intelligence ? ` · ${session.beforeAnalysis.intelligence.subgenre}` : ''} (%${session.beforeAnalysis.genreConfidence}) · Profil: ${session.masteringProfile.name} · ${session.beforeAnalysis.bpm} BPM · ${session.beforeAnalysis.musicalKey} · Karakter Koruma %${session.characterPreservationPct}`
                 : before
-                  ? `Ön Tarama (${sourceOrigin === 'user' ? 'Kullanıcı Dosyası' : 'Sentetik Test'}): ${before.genreLabel} (%${before.genreConfidence}) · ${before.bpm} BPM · ${before.musicalKey} · ${before.issues.length} sorun tespit edildi`
+                  ? `Ön Tarama (${sourceOrigin === 'user' ? 'Kullanıcı Dosyası' : 'Sentetik Test'}): ${before.genreLabel}${before.intelligence ? ` · ${before.intelligence.subgenre}` : ''} (%${before.genreConfidence}) · ${before.bpm} BPM · ${before.musicalKey} · ${before.issues.length} sorun tespit edildi`
                   : 'Karşılaştırma verileri parça yüklendiğinde hesaplanır.'}
             </p>
+            {session?.decisionPlan && (
+              <p className="text-xs text-[#CBD5E1] mt-1">
+                Karar Planı: {session.decisionPlan.summary}
+              </p>
+            )}
           </div>
           {session && (
-            <button
-              type="button"
-              onClick={() => onOpenSection('qc')}
-              className="text-xs text-[#F59E0B] hover:underline whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              Bağımsız Kalite Kontrol Raporu →
-            </button>
+            <div className="flex items-center gap-4">
+              {session.decisionPlan && (
+                <button
+                  type="button"
+                  onClick={() => onOpenSection('mastering')}
+                  className="text-xs text-[#94A3B8] hover:text-[#F8FAFC] hover:underline whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  Karar Planı (8 Soru) →
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => onOpenSection('qc')}
+                className="text-xs text-[#F59E0B] hover:underline whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                Bağımsız Kalite Kontrol Raporu →
+              </button>
+            </div>
           )}
         </div>
 
@@ -517,7 +662,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                   className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-md bg-[#F59E0B] hover:bg-[#D97706] text-[#0B0D11] text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
                 >
                   <Download className="w-3.5 h-3.5" />
-                  {exportBusy === 'wav' ? 'Hazırlanıyor…' : 'WAV 24-bit / 48 kHz'}
+                  {exportBusy === 'wav24' || exportBusy === 'wav' ? 'Hazırlanıyor…' : 'WAV 24-bit / 48 kHz'}
                 </button>
                 <button
                   type="button"

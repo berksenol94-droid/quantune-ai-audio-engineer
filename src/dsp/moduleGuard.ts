@@ -120,8 +120,16 @@ export function runModuleWithSelectiveRollback(
     const cumLowMidLoss = -cumLowMidNormDelta;
 
     const maxAllowedCumulative = baselineMud > 7.0 ? 1.5 : 0.95;
-    if (stepLowMidLoss > maxLowMidDrop || cumLowMidLoss > maxAllowedCumulative) {
-      rejectReason = `${policy.moduleName} 250–500 Hz gövde enerjisini gereksiz düşürdü (kümülatif -${cumLowMidLoss.toFixed(2)} dB, limit ≤ ${maxAllowedCumulative.toFixed(2)} dB)`;
+    const maxAllowedStep =
+      baselineMud > 7.0
+        ? Math.min(maxAllowedCumulative, Math.max(maxLowMidDrop, 1.35))
+        : maxLowMidDrop;
+    const stepExceeded = stepLowMidLoss > maxAllowedStep;
+    const cumExceeded = cumLowMidLoss > maxAllowedCumulative;
+    if (stepExceeded || cumExceeded) {
+      rejectReason = cumExceeded
+        ? `${policy.moduleName} 250–500 Hz gövde enerjisini gereksiz düşürdü (kümülatif -${cumLowMidLoss.toFixed(2)} dB, limit ≤ ${maxAllowedCumulative.toFixed(2)} dB)`
+        : `${policy.moduleName} 250–500 Hz gövde enerjisini tek adımda aşırı düşürdü (adım -${stepLowMidLoss.toFixed(2)} dB, limit ≤ ${maxAllowedStep.toFixed(2)} dB)`;
       restoredMetric = '250–500 Hz Balance';
     }
   }

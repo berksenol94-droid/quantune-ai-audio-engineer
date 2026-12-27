@@ -210,6 +210,8 @@ export function comparePreAndPostExportAnalysis(
 
   const lufsDeltaLu = Number((exported.integratedLufs - preExport.integratedLufs).toFixed(2));
   const truePeakDeltaDb = Number((exported.truePeakDbtp - preExport.truePeakDbtp).toFixed(2));
+  const rmsDeltaDb = Number((exported.rmsDb - preExport.rmsDb).toFixed(2));
+  const exportedBandDeltas = computeEightBandDeltas(preExport, exported);
 
   const lufsWithinTolerance =
     Number.isFinite(lufsDeltaLu) && Math.abs(lufsDeltaLu) <= lufsToleranceLu;
@@ -227,6 +229,9 @@ export function comparePreAndPostExportAnalysis(
     truePeakDeltaDb,
     truePeakToleranceDb,
     truePeakWithinTolerance,
+    preExportRmsDb: preExport.rmsDb,
+    exportedRmsDb: exported.rmsDb,
+    rmsDeltaDb,
     preExportDynamicRangeDr: preExport.dynamicRangeDr,
     exportedDynamicRangeDr: exported.dynamicRangeDr,
     preExportPhaseCorrelation: preExport.phaseCorrelation,
@@ -235,6 +240,7 @@ export function comparePreAndPostExportAnalysis(
     exportedStereoWidth: exported.stereoWidth,
     preExportClippedSamples: preExport.clippedSamples,
     exportedClippedSamples: exported.clippedSamples,
+    exportedBandDeltas,
     decodedFormat: decodedHeader.sampleFormat,
     decodedSampleRate: decodedHeader.sampleRate,
     decodedBitDepth: decodedHeader.bitsPerSample,
@@ -249,6 +255,10 @@ export function createPostExportConsistencyQcCheck(
 ): QcCheckItem {
   const lufsSign = comparison.lufsDeltaLu >= 0 ? '+' : '';
   const tpSign = comparison.truePeakDeltaDb >= 0 ? '+' : '';
+  const rmsPart =
+    typeof comparison.exportedRmsDb === 'number'
+      ? `, RMS ${comparison.exportedRmsDb.toFixed(1)} dB`
+      : '';
   return {
     id: 'qc-post-export-wav',
     metric: '10. Export Sonrası WAV Bağımsız Ölçüm Tutarlılığı',
@@ -257,7 +267,7 @@ export function createPostExportConsistencyQcCheck(
     threshold: `|ΔLUFS| ≤ ${comparison.lufsToleranceLu.toFixed(2)} LU · |ΔTP| ≤ ${comparison.truePeakToleranceDb.toFixed(2)} dB (${comparison.decodedFormat})`,
     verdict: comparison.withinTolerance ? 'passed' : 'failed',
     note: comparison.withinTolerance
-      ? `Yeniden açılan ${comparison.decodedFormat} / ${comparison.decodedSampleRate} Hz WAV ölçümleri export öncesi mastering raporuyla tolerans içinde eşleşti (DR ${comparison.exportedDynamicRangeDr.toFixed(1)}, Faz ${comparison.exportedPhaseCorrelation.toFixed(3)}, Genişlik %${comparison.exportedStereoWidth.toFixed(1)}, Clip ${comparison.exportedClippedSamples}).`
+      ? `Yeniden açılan ${comparison.decodedFormat} / ${comparison.decodedSampleRate} Hz WAV ölçümleri export öncesi mastering raporuyla tolerans içinde eşleşti (DR ${comparison.exportedDynamicRangeDr.toFixed(1)}${rmsPart}, Faz ${comparison.exportedPhaseCorrelation.toFixed(3)}, Genişlik %${comparison.exportedStereoWidth.toFixed(1)}, Clip ${comparison.exportedClippedSamples}).`
       : `Export sonrası WAV ölçüm sapması tolerans dışı: ${
           !comparison.lufsWithinTolerance
             ? `|ΔLUFS| ${Math.abs(comparison.lufsDeltaLu).toFixed(2)} LU > ${comparison.lufsToleranceLu.toFixed(2)} LU`
@@ -531,6 +541,11 @@ export interface ExportedWavAuditParams {
   expectedSampleFormat?: WavSampleFormat;
   expectedSampleRate?: number;
   tolerances?: { lufsLu?: number; truePeakDb?: number };
+  /** Optional already-decoded buffer & header from the exact same wavBytes (avoids duplicate full-track decode peak). */
+  preDecoded?: {
+    buffer: StereoBuffer;
+    header: ParsedWavHeader;
+  };
 }
 
 export interface ExportedWavAuditResult {
@@ -551,7 +566,8 @@ export interface ExportedWavAuditResult {
  * 5. Runs full independent QC directly on the exported WAV PCM buffer & analysis.
  */
 export function auditExportedWavBytes(params: ExportedWavAuditParams): ExportedWavAuditResult {
-  const { buffer: decodedBuffer, header: decodedHeader } = decodeWavBytes(params.wavBytes);
+  const { buffer: decodedBuffer, header: decodedHeader } =
+    params.preDecoded ?? decodeWavBytes(params.wavBytes);
 
   if (params.expectedSampleFormat && decodedHeader.sampleFormat !== params.expectedSampleFormat) {
     throw new Error(

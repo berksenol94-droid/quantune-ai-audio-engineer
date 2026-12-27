@@ -1,12 +1,12 @@
 import {
-  applyBiquadCopy,
   clamp,
-  computeAveragedSpectrum,
+  computeAveragedSpectrumFromStereo,
   designBiquad,
   linearToDb,
   measureLufsAndLra,
   measureTruePeakDbtp,
 } from './fft';
+import { computeAudioIntelligence } from './audioIntelligence';
 import type {
   AnalysisReport,
   DetectedIssue,
@@ -65,14 +65,15 @@ interface RhythmAndPercussionMetrics {
   onsetVarianceRatio: number;
 }
 
-function detectRhythmAndPercussion(
-  mono: Float32Array,
-  lowMono: Float32Array,
+function detectRhythmAndPercussionFromHalfHops(
+  halfFullSq: Float64Array,
+  halfLowSq: Float64Array,
+  halfHighSq: Float64Array,
+  numFrames: number,
   sampleRate: number
 ): RhythmAndPercussionMetrics {
   const frameSize = 1024;
   const hop = 512;
-  const numFrames = Math.floor((mono.length - frameSize) / hop);
   if (numFrames < 24) {
     return {
       bpm: 0,
@@ -84,10 +85,6 @@ function detectRhythmAndPercussion(
     };
   }
 
-  // Extract high-frequency percussion signal (> 1800 Hz) for Afro/percussion/groove analysis
-  const hpPerc = designBiquad('highpass', sampleRate, 1800, 0.7071, 0);
-  const highMono = applyBiquadCopy(mono, hpPerc);
-
   const fullEnergy = new Float64Array(numFrames);
   const lowEnergy = new Float64Array(numFrames);
   const highEnergy = new Float64Array(numFrames);
@@ -95,21 +92,9 @@ function detectRhythmAndPercussion(
   let meanHighE = 0;
 
   for (let f = 0; f < numFrames; f++) {
-    let sFull = 0;
-    let sLow = 0;
-    let sHigh = 0;
-    const off = f * hop;
-    for (let i = 0; i < frameSize; i++) {
-      const vf = mono[off + i];
-      const vl = lowMono[off + i];
-      const vh = highMono[off + i];
-      sFull += vf * vf;
-      sLow += vl * vl;
-      sHigh += vh * vh;
-    }
-    fullEnergy[f] = Math.sqrt(sFull / frameSize);
-    lowEnergy[f] = Math.sqrt(sLow / frameSize);
-    highEnergy[f] = Math.sqrt(sHigh / frameSize);
+    fullEnergy[f] = Math.sqrt((halfFullSq[f] + halfFullSq[f + 1]) / frameSize);
+    lowEnergy[f] = Math.sqrt((halfLowSq[f] + halfLowSq[f + 1]) / frameSize);
+    highEnergy[f] = Math.sqrt((halfHighSq[f] + halfHighSq[f + 1]) / frameSize);
     meanFullE += fullEnergy[f];
     meanHighE += highEnergy[f];
   }
@@ -282,6 +267,7 @@ interface TonalModalityResult {
   musicalKey: string;
   hijazModalIndex: number; // 0..100: affinity for Phrygian Dominant / Hijaz intervals
   tonalRichness: number; // count of significant active pitch classes (0..12)
+  keyCorrelationPeak: number; // best Pearson correlation (-1..+1) for confidence scoring
 }
 
 function detectMusicalKeyAndModality(
@@ -380,6 +366,7 @@ function detectMusicalKeyAndModality(
     musicalKey: bestKey,
     hijazModalIndex,
     tonalRichness,
+    keyCorrelationPeak: Number(Math.max(bestDiatonic, bestHijaz).toFixed(3)),
   };
 }
 
@@ -790,7 +777,25 @@ export function analyzeAudioBuffer(
 ): AnalysisReport {
   const preStart = performance.now();
   const n = buf.left.length;
-  const mono = new Float32Array(n);
+
+  // Stream low-end (<140 Hz) phase correlation, high-band (>1800 Hz) percussion energy,
+  // and 512-sample rhythm hop energies in a single pass (zero full-track Float32Array clones).
+  const lp140 = designBiquad('lowpass', buf.sampleRate, 140, 0.7071, 0);
+  const hpPerc = designBiquad('highpass', buf.sampleRate, 1800, 0.7071, 0);
+  const { b0: lb0, b1: lb1, b2: lb2, a1: la1, a2: la2 } = lp140;
+  const { b0: hb0, b1: hb1, b2: hb2, a1: ha1, a2: ha2 } = hpPerc;
+
+  const rhythmFrameSize = 1024;
+  const rhythmHop = 512;
+  const rhythmNumFrames = Math.max(0, Math.floor((n - rhythmFrameSize) / rhythmHop));
+  const numHalfHops = rhythmNumFrames > 0 ? rhythmNumFrames + 1 : 0;
+  const halfFullSq = new Float64Array(numHalfHops);
+  const halfLowSq = new Float64Array(numHalfHops);
+  const halfHighSq = new Float64Array(numHalfHops);
+
+  // Bounded <= 20s mono slice for AudioIntelligence kick-bass temporal envelope overlap
+  const monoHeadLen = Math.min(n, Math.round(buf.sampleRate * 20));
+  const monoHead = new Float32Array(monoHeadLen);
 
   let sumSqL = 0;
   let sumSqR = 0;
@@ -801,12 +806,20 @@ export function analyzeAudioBuffer(
   let consecutiveClip = 0;
   let peakAbs = 0;
 
+  let lowSqL = 0;
+  let lowSqR = 0;
+  let lowLR = 0;
+
+  let lx1L = 0, lx2L = 0, ly1L = 0, ly2L = 0;
+  let lx1R = 0, lx2R = 0, ly1R = 0, ly2R = 0;
+  let hx1 = 0, hx2 = 0, hy1 = 0, hy2 = 0;
+
   for (let i = 0; i < n; i++) {
     const l = buf.left[i];
     const r = buf.right[i];
-    const m = 0.5 * (l + r);
+    const m = Math.fround(0.5 * (l + r));
     const s = 0.5 * (l - r);
-    mono[i] = m;
+    if (i < monoHeadLen) monoHead[i] = m;
 
     sumSqL += l * l;
     sumSqR += r * r;
@@ -825,6 +838,29 @@ export function analyzeAudioBuffer(
     } else {
       consecutiveClip = 0;
     }
+
+    // Inline lp140 for L & R (exact match to applyBiquadCopy Float32 output)
+    const lowLVal = Math.fround(lb0 * l + lb1 * lx1L + lb2 * lx2L - la1 * ly1L - la2 * ly2L);
+    lx2L = lx1L; lx1L = l; ly2L = ly1L; ly1L = lowLVal;
+
+    const lowRVal = Math.fround(lb0 * r + lb1 * lx1R + lb2 * lx2R - la1 * ly1R - la2 * ly2R);
+    lx2R = lx1R; lx1R = r; ly2R = ly1R; ly1R = lowRVal;
+
+    lowSqL += lowLVal * lowLVal;
+    lowSqR += lowRVal * lowRVal;
+    lowLR += lowLVal * lowRVal;
+
+    // Inline hp1800 on mono for percussion flux
+    const highM = Math.fround(hb0 * m + hb1 * hx1 + hb2 * hx2 - ha1 * hy1 - ha2 * hy2);
+    hx2 = hx1; hx1 = m; hy2 = hy1; hy1 = highM;
+
+    const hopIdx = i >> 9; // i / 512
+    if (hopIdx < numHalfHops) {
+      const lowM = Math.fround(0.5 * (lowLVal + lowRVal));
+      halfFullSq[hopIdx] += m * m;
+      halfLowSq[hopIdx] += lowM * lowM;
+      halfHighSq[hopIdx] += highM * highM;
+    }
   }
 
   const rmsL = Math.sqrt(sumSqL / Math.max(1, n));
@@ -837,20 +873,6 @@ export function analyzeAudioBuffer(
   const denom = Math.sqrt(sumSqL * sumSqR);
   const phaseCorrelation = denom > 1e-12 ? Number(clamp(sumLR / denom, -1, 1).toFixed(3)) : 1;
 
-  // Low-frequency (<140 Hz) phase correlation for club/mono bass safety & kick rhythm tracking
-  const lp140 = designBiquad('lowpass', buf.sampleRate, 140, 0.7071, 0);
-  const lowL = applyBiquadCopy(buf.left, lp140);
-  const lowR = applyBiquadCopy(buf.right, lp140);
-  const lowMono = new Float32Array(n);
-  let lowSqL = 0;
-  let lowSqR = 0;
-  let lowLR = 0;
-  for (let i = 0; i < n; i++) {
-    lowMono[i] = 0.5 * (lowL[i] + lowR[i]);
-    lowSqL += lowL[i] * lowL[i];
-    lowSqR += lowR[i] * lowR[i];
-    lowLR += lowL[i] * lowR[i];
-  }
   const lowDenom = Math.sqrt(lowSqL * lowSqR);
   const lowEndPhaseCorrelation =
     lowDenom > 1e-12 ? Number(clamp(lowLR / lowDenom, -1, 1).toFixed(3)) : 1;
@@ -955,7 +977,7 @@ export function analyzeAudioBuffer(
   const deepStart = performance.now();
   const fftSize = 4096;
   const maxFrames = 48;
-  const powerSpec = computeAveragedSpectrum(mono, fftSize, maxFrames);
+  const powerSpec = computeAveragedSpectrumFromStereo(buf.left, buf.right, fftSize, maxFrames);
 
   // Build 64 log-spaced display bins (20 Hz -> 20 kHz)
   const spectrumDb: number[] = [];
@@ -1033,7 +1055,13 @@ export function analyzeAudioBuffer(
   if (bands.high > -62) instruments.push('Hi-Hats & Percussion');
   if (instruments.length === 0) instruments.push('Full-Range Stereo Mix');
 
-  const rhythm = detectRhythmAndPercussion(mono, lowMono, buf.sampleRate);
+  const rhythm = detectRhythmAndPercussionFromHalfHops(
+    halfFullSq,
+    halfLowSq,
+    halfHighSq,
+    rhythmNumFrames,
+    buf.sampleRate
+  );
   const { bpm, grooveScore } = rhythm;
   const modality = detectMusicalKeyAndModality(powerSpec, buf.sampleRate, fftSize);
   const musicalKey = modality.musicalKey;
@@ -1156,6 +1184,48 @@ export function analyzeAudioBuffer(
     });
   }
 
+  const intelligence = computeAudioIntelligence({
+    mono: monoHead,
+    sampleRate: buf.sampleRate,
+    powerSpec,
+    fftSize,
+    genre,
+    genreLabel: GENRE_LABELS[genre],
+    genreConfidence,
+    genreScores: genreDecision.genreScores,
+    genreFeatures: genreDecision.genreFeatures,
+    bpm,
+    grooveScore,
+    kickRegularity: rhythm.kickRegularity,
+    percussionDensity: rhythm.percussionDensity,
+    offbeatGrooveRatio: rhythm.offbeatGrooveRatio,
+    onsetVarianceRatio: rhythm.onsetVarianceRatio,
+    musicalKey,
+    hijazModalIndex: modality.hijazModalIndex,
+    tonalRichness: modality.tonalRichness,
+    keyCorrelationPeak: modality.keyCorrelationPeak,
+    bands8,
+    spectralCentroidHz,
+    spectralBalanceScore,
+    kickBassRatioDb,
+    midrangeClarityDb,
+    vocalHarshnessIndexDb,
+    vocalPresence,
+    vocalDetected,
+    stereoWidth,
+    phaseCorrelation,
+    lowEndPhaseCorrelation,
+    monoCompatibilityLossDb,
+    integratedLufs,
+    truePeakDbtp,
+    dynamicRangeDr,
+    crestFactorDb,
+    transientPunchScore,
+    clippedSamples,
+    distortionEstimatePct,
+    fastMode: options?.fastMode,
+  });
+
   const deepScanDurationMs = Math.max(1, Math.round(performance.now() - deepStart));
 
   return {
@@ -1205,5 +1275,6 @@ export function analyzeAudioBuffer(
     deepScanDurationMs,
     problemSegments: problemSegments.slice(0, 8),
     issues,
+    intelligence,
   };
 }

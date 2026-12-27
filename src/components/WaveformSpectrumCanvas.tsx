@@ -1,6 +1,12 @@
-import React, { useEffect, useRef } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import type { ABMode } from '../dsp/audioPlayer';
-import type { AnalysisReport, StereoBuffer } from '../dsp/types';
+import type { AnalysisReport, ProblemSegment, StereoBuffer } from '../dsp/types';
+import {
+  computeTimeRulerTicks,
+  extractWaveformEnvelope,
+  formatPreciseTimestamp,
+  sampleSpectrumAtFrequency,
+} from '../dsp/visualizationData';
 
 interface WaveformCanvasProps {
   original: StereoBuffer | null;
@@ -9,7 +15,22 @@ interface WaveformCanvasProps {
   currentTime: number;
   duration: number;
   onSeek: (timeSec: number) => void;
+  problemSegments?: ProblemSegment[];
+  heightClass?: string;
 }
+
+interface WaveformHoverInfo {
+  timeSec: number;
+  peakDb: number;
+  rmsDb: number;
+  clipped: boolean;
+  xRatio: number;
+}
+
+const WAVE_PAD_LEFT = 40;
+const WAVE_PAD_RIGHT = 10;
+const WAVE_PAD_TOP = 10;
+const WAVE_PAD_BOTTOM = 22;
 
 export const WaveformCanvas: React.FC<WaveformCanvasProps> = ({
   original,
@@ -18,8 +39,43 @@ export const WaveformCanvas: React.FC<WaveformCanvasProps> = ({
   currentTime,
   duration,
   onSeek,
+  problemSegments = [],
+  heightClass = 'h-40',
 }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const [canvasWidth, setCanvasWidth] = useState(720);
+  const [hover, setHover] = useState<WaveformHoverInfo | null>(null);
+
+  const activeBuf = activeMode === 'processed' && processed ? processed : original;
+  const plotCols = Math.max(120, Math.min(900, Math.floor(canvasWidth - WAVE_PAD_LEFT - WAVE_PAD_RIGHT)));
+
+  const activeEnvelope = useMemo(
+    () => (activeBuf ? extractWaveformEnvelope(activeBuf, plotCols) : []),
+    [activeBuf, plotCols]
+  );
+
+  const ghostEnvelope = useMemo(
+    () =>
+      original && processed && activeMode === 'processed'
+        ? extractWaveformEnvelope(original, plotCols)
+        : [],
+    [original, processed, activeMode, plotCols]
+  );
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const updateSize = () => {
+      const rect = canvas.getBoundingClientRect();
+      if (rect.width >= 200) {
+        setCanvasWidth(Math.floor(rect.width));
+      }
+    };
+    updateSize();
+    const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(updateSize) : null;
+    ro?.observe(canvas);
+    return () => ro?.disconnect();
+  }, []);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -27,110 +83,233 @@ export const WaveformCanvas: React.FC<WaveformCanvasProps> = ({
     const dpr = window.devicePixelRatio || 1;
     const rect = canvas.getBoundingClientRect();
     const w = Math.max(300, Math.floor(rect.width));
-    const h = Math.max(120, Math.floor(rect.height));
+    const h = Math.max(128, Math.floor(rect.height));
     canvas.width = w * dpr;
     canvas.height = h * dpr;
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
+    const plotW = Math.max(40, w - WAVE_PAD_LEFT - WAVE_PAD_RIGHT);
+    const plotH = Math.max(40, h - WAVE_PAD_TOP - WAVE_PAD_BOTTOM);
+    const midY = WAVE_PAD_TOP + plotH / 2;
+    const ampScale = plotH * 0.47;
+
     ctx.scale(dpr, dpr);
     ctx.fillStyle = '#0E1118';
     ctx.fillRect(0, 0, w, h);
 
-    // Subtle horizontal grid lines (-6 dB, 0 center, +6 dB)
-    ctx.strokeStyle = '#1D2432';
+    // Calibrated dBFS horizontal grid lines (0 dB, -6 dB [0.5], -12 dB [0.25], -∞ center)
+    const dbGuides: Array<{ linear: number; label: string }> = [
+      { linear: 1.0, label: '0 dB' },
+      { linear: 0.5, label: '-6' },
+      { linear: 0.25, label: '-12' },
+    ];
+
+    ctx.font = '10px "JetBrains Mono", monospace';
     ctx.lineWidth = 1;
-    for (const frac of [0.25, 0.5, 0.75]) {
-      const y = Math.round(h * frac) + 0.5;
+
+    // Center -∞ zero-crossing axis
+    ctx.strokeStyle = '#252E40';
+    ctx.beginPath();
+    ctx.moveTo(WAVE_PAD_LEFT, Math.round(midY) + 0.5);
+    ctx.lineTo(WAVE_PAD_LEFT + plotW, Math.round(midY) + 0.5);
+    ctx.stroke();
+    ctx.fillStyle = '#6B778D';
+    ctx.textAlign = 'right';
+    ctx.fillText('-∞', WAVE_PAD_LEFT - 6, midY + 3);
+
+    for (const g of dbGuides) {
+      const dy = g.linear * ampScale;
+      const yPos = Math.round(midY - dy) + 0.5;
+      const yNeg = Math.round(midY + dy) + 0.5;
+      ctx.strokeStyle = g.linear === 1 ? '#232B3B' : '#181F2D';
       ctx.beginPath();
-      ctx.moveTo(0, y);
-      ctx.lineTo(w, y);
+      ctx.moveTo(WAVE_PAD_LEFT, yPos);
+      ctx.lineTo(WAVE_PAD_LEFT + plotW, yPos);
+      ctx.moveTo(WAVE_PAD_LEFT, yNeg);
+      ctx.lineTo(WAVE_PAD_LEFT + plotW, yNeg);
       ctx.stroke();
+
+      ctx.fillStyle = '#6B778D';
+      ctx.textAlign = 'right';
+      ctx.fillText(g.label, WAVE_PAD_LEFT - 6, yPos + 3);
     }
 
-    const activeBuf = activeMode === 'processed' && processed ? processed : original;
-    if (!activeBuf) {
+    // Left vertical axis rule
+    ctx.strokeStyle = '#242D3F';
+    ctx.beginPath();
+    ctx.moveTo(WAVE_PAD_LEFT + 0.5, WAVE_PAD_TOP);
+    ctx.lineTo(WAVE_PAD_LEFT + 0.5, WAVE_PAD_TOP + plotH);
+    ctx.stroke();
+
+    if (!activeBuf || activeEnvelope.length === 0) {
       ctx.fillStyle = '#6B778D';
-      ctx.font = '13px "Plus Jakarta Sans", sans-serif';
+      ctx.font = '12px "Plus Jakarta Sans", sans-serif';
       ctx.textAlign = 'center';
-      ctx.fillText('Dalga formu önizlemesi için ses dosyası yükleyin veya stüdyo test parçası seçin', w / 2, h / 2 + 4);
+      ctx.fillText(
+        'Gerçek dalga formu ve dBFS/zaman ölçümü için ses dosyası yükleyin',
+        WAVE_PAD_LEFT + plotW / 2,
+        midY + 4
+      );
       return;
     }
 
-    const drawWave = (buf: StereoBuffer, stroke: string, fill: string, alpha = 1) => {
-      const left = buf.left;
-      const right = buf.right;
-      const samplesPerPx = Math.max(1, Math.floor(left.length / w));
-      const midY = h / 2;
-      const ampScale = h * 0.44;
+    // Calibrated Time X-axis grid & ticks
+    const effectiveDur = duration > 0 ? duration : activeBuf.duration;
+    const ticks = computeTimeRulerTicks(effectiveDur, Math.min(8, Math.max(4, Math.floor(plotW / 85))));
+    for (const tick of ticks) {
+      const frac = effectiveDur > 0 ? tick.sec / effectiveDur : 0;
+      const x = WAVE_PAD_LEFT + frac * plotW;
+      ctx.strokeStyle = '#181F2D';
+      ctx.beginPath();
+      ctx.moveTo(Math.round(x) + 0.5, WAVE_PAD_TOP);
+      ctx.lineTo(Math.round(x) + 0.5, WAVE_PAD_TOP + plotH);
+      ctx.stroke();
 
+      ctx.fillStyle = '#7D8AA3';
+      ctx.font = '10px "JetBrains Mono", monospace';
+      ctx.textAlign = frac > 0.92 ? 'right' : frac < 0.04 ? 'left' : 'center';
+      ctx.fillText(tick.label, x, h - 6);
+    }
+
+    // Shaded Problem Segments (real detected clipping / phase drop regions)
+    if (effectiveDur > 0 && problemSegments.length > 0) {
+      for (const seg of problemSegments) {
+        const x1 = WAVE_PAD_LEFT + Math.max(0, Math.min(1, seg.startSec / effectiveDur)) * plotW;
+        const x2 = WAVE_PAD_LEFT + Math.max(0, Math.min(1, seg.endSec / effectiveDur)) * plotW;
+        const segW = Math.max(3, x2 - x1);
+        ctx.fillStyle = seg.issueType === 'clipping' ? 'rgba(220, 38, 38, 0.16)' : 'rgba(245, 158, 11, 0.14)';
+        ctx.fillRect(x1, WAVE_PAD_TOP, segW, plotH);
+      }
+    }
+
+    const drawEnvelope = (
+      env: typeof activeEnvelope,
+      peakColor: string,
+      rmsColor: string,
+      alpha: number,
+      highlightClip: boolean
+    ) => {
+      if (!env.length) return;
       ctx.save();
       ctx.globalAlpha = alpha;
-      ctx.fillStyle = fill;
-      ctx.strokeStyle = stroke;
-      ctx.lineWidth = 1;
+      const colW = plotW / env.length;
+      const barW = Math.max(1, Math.ceil(colW));
 
-      for (let x = 0; x < w; x++) {
-        const start = x * samplesPerPx;
-        const end = Math.min(left.length, start + samplesPerPx);
-        let minVal = 0;
-        let maxVal = 0;
-        let clipped = false;
-        const step = Math.max(1, Math.floor((end - start) / 24));
-        for (let i = start; i < end; i += step) {
-          const s = 0.5 * (left[i] + right[i]);
-          if (s < minVal) minVal = s;
-          if (s > maxVal) maxVal = s;
-          if (Math.abs(left[i]) >= 0.996 || Math.abs(right[i]) >= 0.996) clipped = true;
+      for (let i = 0; i < env.length; i++) {
+        const col = env[i];
+        const x = WAVE_PAD_LEFT + i * colW;
+        const yTop = midY - col.max * ampScale;
+        const yBot = midY - col.min * ampScale;
+        const peakH = Math.max(1, yBot - yTop);
+
+        ctx.fillStyle = highlightClip && col.clipped ? '#EF4444' : peakColor;
+        ctx.fillRect(x, yTop, barW, peakH);
+
+        // Real RMS inner body
+        const rmsHalf = col.rms * ampScale;
+        if (rmsHalf >= 0.75) {
+          ctx.fillStyle = highlightClip && col.clipped ? '#FCA5A5' : rmsColor;
+          ctx.fillRect(x, midY - rmsHalf, barW, Math.max(1, rmsHalf * 2));
         }
-        const yTop = midY - maxVal * ampScale;
-        const yBot = midY - minVal * ampScale;
-        const barH = Math.max(1, yBot - yTop);
-        ctx.fillStyle = clipped && activeMode === 'original' ? '#DC2626' : fill;
-        ctx.fillRect(x, yTop, 1, barH);
       }
       ctx.restore();
     };
 
-    // Draw background reference ghost when processed is active
-    if (original && processed && activeMode === 'processed') {
-      drawWave(original, '#475569', '#334155', 0.35);
+    // Original ghost reference behind processed master
+    if (ghostEnvelope.length > 0) {
+      drawEnvelope(ghostEnvelope, '#334155', '#475569', 0.34, false);
     }
 
-    drawWave(
-      activeBuf,
-      activeMode === 'processed' ? '#F59E0B' : '#94A3B8',
-      activeMode === 'processed' ? '#F59E0B' : '#94A3B8',
-      0.95
+    const isProcessed = activeMode === 'processed' && Boolean(processed);
+    drawEnvelope(
+      activeEnvelope,
+      isProcessed ? '#D97706' : '#64748B',
+      isProcessed ? '#FBBF24' : '#CBD5E1',
+      0.95,
+      !isProcessed
     );
 
-    // Playhead indicator
-    if (duration > 0) {
-      const px = Math.round((currentTime / duration) * w) + 0.5;
+    // Hover cursor vertical line
+    if (hover) {
+      const hx = Math.round(WAVE_PAD_LEFT + hover.xRatio * plotW) + 0.5;
+      ctx.strokeStyle = 'rgba(148, 163, 184, 0.65)';
+      ctx.lineWidth = 1;
+      ctx.setLineDash([3, 3]);
+      ctx.beginPath();
+      ctx.moveTo(hx, WAVE_PAD_TOP);
+      ctx.lineTo(hx, WAVE_PAD_TOP + plotH);
+      ctx.stroke();
+      ctx.setLineDash([]);
+    }
+
+    // Live Playhead indicator
+    if (effectiveDur > 0) {
+      const px = Math.round(WAVE_PAD_LEFT + Math.max(0, Math.min(1, currentTime / effectiveDur)) * plotW) + 0.5;
       ctx.strokeStyle = '#F8FAFC';
       ctx.lineWidth = 1.5;
       ctx.beginPath();
-      ctx.moveTo(px, 0);
-      ctx.lineTo(px, h);
+      ctx.moveTo(px, WAVE_PAD_TOP);
+      ctx.lineTo(px, WAVE_PAD_TOP + plotH);
       ctx.stroke();
     }
-  }, [original, processed, activeMode, currentTime, duration]);
+  }, [activeBuf, activeEnvelope, ghostEnvelope, processed, activeMode, currentTime, duration, problemSegments, hover]);
+
+  const computeFractionFromEvent = (e: React.MouseEvent<HTMLCanvasElement>): number | null => {
+    if (!canvasRef.current) return null;
+    const rect = canvasRef.current.getBoundingClientRect();
+    const plotW = Math.max(1, rect.width - WAVE_PAD_LEFT - WAVE_PAD_RIGHT);
+    const localX = e.clientX - rect.left - WAVE_PAD_LEFT;
+    return Math.max(0, Math.min(1, localX / plotW));
+  };
 
   const handleClick = (e: React.MouseEvent<HTMLCanvasElement>) => {
-    if (!duration || !canvasRef.current) return;
-    const rect = canvasRef.current.getBoundingClientRect();
-    const frac = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
-    onSeek(frac * duration);
+    const effectiveDur = duration > 0 ? duration : activeBuf?.duration ?? 0;
+    if (!effectiveDur) return;
+    const frac = computeFractionFromEvent(e);
+    if (frac === null) return;
+    onSeek(frac * effectiveDur);
+  };
+
+  const handleMouseMove = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    if (!activeBuf || activeEnvelope.length === 0) return;
+    const frac = computeFractionFromEvent(e);
+    if (frac === null) return;
+    const idx = Math.min(activeEnvelope.length - 1, Math.max(0, Math.floor(frac * activeEnvelope.length)));
+    const col = activeEnvelope[idx];
+    const effectiveDur = duration > 0 ? duration : activeBuf.duration;
+    setHover({
+      timeSec: frac * effectiveDur,
+      peakDb: col.peakDb,
+      rmsDb: col.rmsDb,
+      clipped: col.clipped,
+      xRatio: frac,
+    });
   };
 
   return (
-    <canvas
-      ref={canvasRef}
-      data-testid="waveform-canvas"
-      onClick={handleClick}
-      className="w-full h-36 rounded-md border border-[#262D3D] cursor-pointer block"
-      aria-label="Ses dalga formu zaman çizelgesi"
-    />
+    <div className="relative">
+      <canvas
+        ref={canvasRef}
+        data-testid="waveform-canvas"
+        onClick={handleClick}
+        onMouseMove={handleMouseMove}
+        onMouseLeave={() => setHover(null)}
+        className={`w-full ${heightClass} rounded-md border border-[#262D3D] cursor-pointer block`}
+        aria-label="Ses dalga formu zaman ve dBFS çizelgesi"
+      />
+      {hover && (
+        <div
+          className="pointer-events-none absolute top-2 right-2 bg-[#0B0E14]/95 border border-[#313B52] rounded px-2.5 py-1 text-[11px] font-mono-tabular text-[#E6EAF2] flex flex-wrap items-center gap-2.5"
+          aria-live="off"
+        >
+          <span className="text-[#F59E0B]">{formatPreciseTimestamp(hover.timeSec)}</span>
+          <span>Peak {hover.peakDb <= -119 ? '-∞' : `${hover.peakDb.toFixed(1)}`} dBFS</span>
+          <span className="text-[#94A3B8]">RMS {hover.rmsDb <= -119 ? '-∞' : `${hover.rmsDb.toFixed(1)}`} dBFS</span>
+          {hover.clipped && <span className="text-[#EF4444] font-semibold">CLIP</span>}
+        </div>
+      )}
+    </div>
   );
 };
 
@@ -141,6 +320,20 @@ interface SpectrumCanvasProps {
   heightClass?: string;
 }
 
+interface SpectrumHoverInfo {
+  hz: number;
+  beforeDb: number | null;
+  afterDb: number | null;
+  xRatio: number;
+}
+
+const SPEC_PAD_LEFT = 46;
+const SPEC_PAD_RIGHT = 14;
+const SPEC_PAD_TOP = 20;
+const SPEC_PAD_BOTTOM = 24;
+const SPEC_MIN_DB = -84;
+const SPEC_MAX_DB = 0;
+
 export const SpectrumCanvas: React.FC<SpectrumCanvasProps> = ({
   before,
   after,
@@ -148,6 +341,7 @@ export const SpectrumCanvas: React.FC<SpectrumCanvasProps> = ({
   heightClass = 'h-48',
 }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const [hover, setHover] = useState<SpectrumHoverInfo | null>(null);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -155,7 +349,7 @@ export const SpectrumCanvas: React.FC<SpectrumCanvasProps> = ({
     const dpr = window.devicePixelRatio || 1;
     const rect = canvas.getBoundingClientRect();
     const w = Math.max(300, Math.floor(rect.width));
-    const h = Math.max(140, Math.floor(rect.height));
+    const h = Math.max(148, Math.floor(rect.height));
     canvas.width = w * dpr;
     canvas.height = h * dpr;
     const ctx = canvas.getContext('2d');
@@ -165,16 +359,40 @@ export const SpectrumCanvas: React.FC<SpectrumCanvasProps> = ({
     ctx.fillStyle = '#0E1118';
     ctx.fillRect(0, 0, w, h);
 
-    const padLeft = 36;
-    const padRight = 14;
-    const padTop = 14;
-    const padBottom = 24;
-    const plotW = w - padLeft - padRight;
-    const plotH = h - padTop - padBottom;
+    const plotW = Math.max(60, w - SPEC_PAD_LEFT - SPEC_PAD_RIGHT);
+    const plotH = Math.max(60, h - SPEC_PAD_TOP - SPEC_PAD_BOTTOM);
 
-    // Frequency vertical grid lines
     const minLog = Math.log10(20);
     const maxLog = Math.log10(20000);
+    const hzToX = (hz: number) =>
+      SPEC_PAD_LEFT + ((Math.log10(Math.max(20, Math.min(20000, hz))) - minLog) / (maxLog - minLog)) * plotW;
+    const dbToY = (db: number) => {
+      const clamped = Math.max(SPEC_MIN_DB, Math.min(SPEC_MAX_DB, db));
+      return SPEC_PAD_TOP + ((SPEC_MAX_DB - clamped) / (SPEC_MAX_DB - SPEC_MIN_DB)) * plotH;
+    };
+
+    // Subtle acoustic band labels along the top edge
+    const bandRegions = [
+      { label: 'Sub', lo: 20, hi: 60 },
+      { label: 'Bass', lo: 60, hi: 120 },
+      { label: 'Low', lo: 120, hi: 250 },
+      { label: 'L-Mid', lo: 250, hi: 500 },
+      { label: 'Mid', lo: 500, hi: 2000 },
+      { label: 'U-Mid', lo: 2000, hi: 6000 },
+      { label: 'Pres', lo: 6000, hi: 12000 },
+      { label: 'Air', lo: 12000, hi: 20000 },
+    ];
+    ctx.font = '9px "JetBrains Mono", monospace';
+    ctx.fillStyle = '#536078';
+    ctx.textAlign = 'center';
+    for (const br of bandRegions) {
+      const cx = (hzToX(br.lo) + hzToX(br.hi)) / 2;
+      if (hzToX(br.hi) - hzToX(br.lo) >= 28) {
+        ctx.fillText(br.label, cx, 12);
+      }
+    }
+
+    // Frequency vertical grid lines
     const freqLabels = [
       { hz: 30, label: '30' },
       { hz: 60, label: '60' },
@@ -188,30 +406,32 @@ export const SpectrumCanvas: React.FC<SpectrumCanvasProps> = ({
       { hz: 16000, label: '16k' },
     ];
 
-    ctx.strokeStyle = '#1D2432';
-    ctx.fillStyle = '#6B778D';
+    ctx.strokeStyle = '#19202F';
+    ctx.fillStyle = '#7D8AA3';
     ctx.font = '10px "JetBrains Mono", monospace';
     ctx.lineWidth = 1;
 
     for (const fl of freqLabels) {
-      const x = padLeft + ((Math.log10(fl.hz) - minLog) / (maxLog - minLog)) * plotW;
+      const x = hzToX(fl.hz);
       ctx.beginPath();
-      ctx.moveTo(Math.round(x) + 0.5, padTop);
-      ctx.lineTo(Math.round(x) + 0.5, padTop + plotH);
+      ctx.moveTo(Math.round(x) + 0.5, SPEC_PAD_TOP);
+      ctx.lineTo(Math.round(x) + 0.5, SPEC_PAD_TOP + plotH);
       ctx.stroke();
       ctx.textAlign = 'center';
       ctx.fillText(fl.label, x, h - 7);
     }
 
-    // Horizontal dB lines (-80 dB to -10 dB)
-    for (const db of [-70, -50, -30, -10]) {
-      const y = padTop + ((db - -10) / (-85 - -10)) * plotH;
+    // Horizontal calibrated dBFS lines (0 dB down to -72 dB in 12 dB steps)
+    for (const db of [0, -12, -24, -36, -48, -60, -72]) {
+      const y = dbToY(db);
+      ctx.strokeStyle = db === 0 ? '#2A3347' : '#19202F';
       ctx.beginPath();
-      ctx.moveTo(padLeft, Math.round(y) + 0.5);
-      ctx.lineTo(padLeft + plotW, Math.round(y) + 0.5);
+      ctx.moveTo(SPEC_PAD_LEFT, Math.round(y) + 0.5);
+      ctx.lineTo(SPEC_PAD_LEFT + plotW, Math.round(y) + 0.5);
       ctx.stroke();
+      ctx.fillStyle = '#7D8AA3';
       ctx.textAlign = 'right';
-      ctx.fillText(`${db}`, padLeft - 6, y + 3);
+      ctx.fillText(`${db} dB`, SPEC_PAD_LEFT - 6, y + 3);
     }
 
     const drawCurve = (report: AnalysisReport, color: string, fillAlpha: number, dashed = false) => {
@@ -223,9 +443,8 @@ export const SpectrumCanvas: React.FC<SpectrumCanvasProps> = ({
       ctx.beginPath();
       if (dashed) ctx.setLineDash([4, 3]);
       for (let i = 0; i < bins.length; i++) {
-        const x = padLeft + ((Math.log10(Math.max(20, freqs[i])) - minLog) / (maxLog - minLog)) * plotW;
-        const clampedDb = Math.max(-85, Math.min(-10, bins[i]));
-        const y = padTop + ((clampedDb - -10) / (-85 - -10)) * plotH;
+        const x = hzToX(freqs[i]);
+        const y = dbToY(bins[i]);
         if (i === 0) ctx.moveTo(x, y);
         else ctx.lineTo(x, y);
       }
@@ -234,8 +453,8 @@ export const SpectrumCanvas: React.FC<SpectrumCanvasProps> = ({
       ctx.stroke();
 
       if (fillAlpha > 0) {
-        ctx.lineTo(padLeft + plotW, padTop + plotH);
-        ctx.lineTo(padLeft, padTop + plotH);
+        ctx.lineTo(hzToX(freqs[freqs.length - 1]), SPEC_PAD_TOP + plotH);
+        ctx.lineTo(hzToX(freqs[0]), SPEC_PAD_TOP + plotH);
         ctx.closePath();
         ctx.fillStyle = color;
         ctx.globalAlpha = fillAlpha;
@@ -246,23 +465,108 @@ export const SpectrumCanvas: React.FC<SpectrumCanvasProps> = ({
 
     if (!before && !after) {
       ctx.fillStyle = '#6B778D';
-      ctx.font = '13px "Plus Jakarta Sans", sans-serif';
+      ctx.font = '12px "Plus Jakarta Sans", sans-serif';
       ctx.textAlign = 'center';
-      ctx.fillText('Frekans spektrumu analiz tamamlandığında burada çizilir', w / 2, h / 2);
+      ctx.fillText('Gerçek FFT frekans spektrumu analiz sonrası burada çizilir', SPEC_PAD_LEFT + plotW / 2, SPEC_PAD_TOP + plotH / 2);
       return;
     }
 
-    if (before) drawCurve(before, '#64748B', 0.12, false);
+    if (before) drawCurve(before, '#64748B', 0.14, false);
     if (reference) drawCurve(reference, '#38BDF8', 0.08, true);
-    if (after) drawCurve(after, '#F59E0B', 0.16, false);
-  }, [before, after, reference]);
+    if (after) drawCurve(after, '#F59E0B', 0.17, false);
+
+    // Real detected narrow-band resonance peak markers
+    const resSource = before;
+    if (resSource && resSource.resonances.length > 0) {
+      for (const res of resSource.resonances.slice(0, 4)) {
+        const rx = hzToX(res.frequencyHz);
+        const mag = sampleSpectrumAtFrequency(resSource, res.frequencyHz);
+        if (mag === null) continue;
+        const ry = dbToY(mag);
+        ctx.save();
+        ctx.fillStyle = '#EF4444';
+        ctx.beginPath();
+        ctx.arc(rx, ry, 3, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+      }
+    }
+
+    // Hover crosshair & real interpolated point markers
+    if (hover) {
+      const hx = Math.round(SPEC_PAD_LEFT + hover.xRatio * plotW) + 0.5;
+      ctx.strokeStyle = 'rgba(148, 163, 184, 0.55)';
+      ctx.lineWidth = 1;
+      ctx.setLineDash([3, 3]);
+      ctx.beginPath();
+      ctx.moveTo(hx, SPEC_PAD_TOP);
+      ctx.lineTo(hx, SPEC_PAD_TOP + plotH);
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      if (hover.beforeDb !== null) {
+        ctx.fillStyle = '#94A3B8';
+        ctx.beginPath();
+        ctx.arc(hx, dbToY(hover.beforeDb), 3.5, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      if (hover.afterDb !== null) {
+        ctx.fillStyle = '#F59E0B';
+        ctx.beginPath();
+        ctx.arc(hx, dbToY(hover.afterDb), 3.5, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+  }, [before, after, reference, hover]);
+
+  const handleMouseMove = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    if (!before && !after) return;
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const rect = canvas.getBoundingClientRect();
+    const plotW = Math.max(1, rect.width - SPEC_PAD_LEFT - SPEC_PAD_RIGHT);
+    const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left - SPEC_PAD_LEFT) / plotW));
+    const hz = Math.pow(10, Math.log10(20) + ratio * (Math.log10(20000) - Math.log10(20)));
+    setHover({
+      hz,
+      beforeDb: sampleSpectrumAtFrequency(before, hz),
+      afterDb: sampleSpectrumAtFrequency(after, hz),
+      xRatio: ratio,
+    });
+  };
+
+  const formatHz = (hz: number) => (hz >= 1000 ? `${(hz / 1000).toFixed(2)} kHz` : `${Math.round(hz)} Hz`);
 
   return (
-    <canvas
-      ref={canvasRef}
-      data-testid="spectrum-canvas"
-      className={`w-full ${heightClass} rounded-md border border-[#262D3D] block`}
-      aria-label="Logaritmik frekans spektrumu grafiği"
-    />
+    <div className="relative">
+      <canvas
+        ref={canvasRef}
+        data-testid="spectrum-canvas"
+        onMouseMove={handleMouseMove}
+        onMouseLeave={() => setHover(null)}
+        className={`w-full ${heightClass} rounded-md border border-[#262D3D] block cursor-crosshair`}
+        aria-label="Logaritmik frekans spektrumu grafiği (Hz ve dBFS)"
+      />
+      {hover && (
+        <div
+          className="pointer-events-none absolute top-2 right-2 bg-[#0B0E14]/95 border border-[#313B52] rounded px-2.5 py-1 text-[11px] font-mono-tabular text-[#E6EAF2] flex flex-wrap items-center gap-2.5"
+          aria-live="off"
+        >
+          <span className="text-[#F8FAFC] font-semibold">{formatHz(hover.hz)}</span>
+          {hover.beforeDb !== null && (
+            <span className="text-[#94A3B8]">Önce {hover.beforeDb.toFixed(1)} dB</span>
+          )}
+          {hover.afterDb !== null && (
+            <span className="text-[#F59E0B]">Sonra {hover.afterDb.toFixed(1)} dB</span>
+          )}
+          {hover.beforeDb !== null && hover.afterDb !== null && (
+            <span className="text-[#38BDF8]">
+              Δ {hover.afterDb - hover.beforeDb >= 0 ? '+' : ''}
+              {(hover.afterDb - hover.beforeDb).toFixed(1)} dB
+            </span>
+          )}
+        </div>
+      )}
+    </div>
   );
 };

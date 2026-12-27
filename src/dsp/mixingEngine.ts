@@ -1,5 +1,4 @@
 import {
-  applyBiquadCopy,
   applyStereoBiquad,
   clamp,
   cloneBuffer,
@@ -7,10 +6,17 @@ import {
   designBiquad,
   linearToDb,
 } from './fft';
+import { analyzeAudioBuffer } from './analysisEngine';
 import { captureModuleMetrics, runModuleWithSelectiveRollback } from './moduleGuard';
 import { monoMakerBelowHz } from './repairEngine';
+import {
+  applyMixingUserControls,
+  hasActiveMixingUserControls,
+  type MixingControlsState,
+} from './studioControls';
 import type {
   AnalysisReport,
+  MasteringDecisionPlan,
   MixingResult,
   ModuleExecutionLog,
   RollbackEvent,
@@ -100,7 +106,9 @@ export function runMixingEngine(
   initialAnalysis: AnalysisReport,
   stems?: StemTrack[],
   strictRollback = true,
-  baselineAnalysis?: AnalysisReport
+  baselineAnalysis?: AnalysisReport,
+  decisionPlan?: MasteringDecisionPlan | null,
+  userControls?: MixingControlsState | null
 ): MixingResult {
   const multitrackBuf = stems && stems.length > 0 ? mixMultitrackStems(stems) : null;
   let currentBuf = multitrackBuf ? multitrackBuf : cloneBuffer(source);
@@ -198,25 +206,35 @@ export function runMixingEngine(
     afterMetrics: snap0,
   });
 
-  // 2. Kick & Bass Balance (ONLY when Sub 20-60 Hz vs Kick 60-120 Hz actually has an imbalance > 4.5 dB)
-  const kickBassImbalance = Math.abs(currentAnalysis.kickBassRatioDb) > 4.5;
+  // 2. Kick & Bass Balance (Driven by Decision Plan clash score & Sub/Kick ratio)
+  const planKb = decisionPlan?.dspOverrides.kickBassBalance;
+  const kickBassImbalance = planKb ? planKb.enabled : Math.abs(currentAnalysis.kickBassRatioDb) > 4.5;
   if (kickBassImbalance) {
-    const subAdj = clamp(-currentAnalysis.kickBassRatioDb * 0.16, -1.0, 1.0);
+    const subAdj = planKb ? planKb.subAdjDb : clamp(-currentAnalysis.kickBassRatioDb * 0.16, -1.0, 1.0);
+    const kickFocusHz = planKb?.kickFocusHz ?? 88;
+    const kickAdj = planKb?.kickAdjDb ?? 0;
+    const paramDesc = [
+      Math.abs(subAdj) >= 0.2 ? `55 Hz ${subAdj >= 0 ? '+' : ''}${subAdj.toFixed(2)} dB (Q=1.3)` : null,
+      Math.abs(kickAdj) >= 0.2 ? `${kickFocusHz} Hz ${kickAdj >= 0 ? '+' : ''}${kickAdj.toFixed(2)} dB (Q=1.6)` : null,
+    ]
+      .filter(Boolean)
+      .join(' · ');
     runGuarded(
       'kick-bass-balance',
       'Kick & Bass Balance / Sidechain',
-      `Sub (20–60 Hz) ve Kick (60–120 Hz) arasında ${currentAnalysis.kickBassRatioDb.toFixed(1)} dB dengesizlik mevcut`,
-      `55 Hz ${subAdj >= 0 ? '+' : ''}${subAdj.toFixed(1)} dB · Q=1.3`,
+      planKb?.reason ?? `Sub (20–60 Hz) ve Kick (60–120 Hz) arasında ${currentAnalysis.kickBassRatioDb.toFixed(1)} dB dengesizlik mevcut`,
+      paramDesc || '55 Hz Kontrollü Denge',
       'Kick ve sub bas ilişkisi orijinal ağırlığı koruyarak dengelendi',
       (draft) => {
-        applyStereoBiquad(draft, 'peaking', 55, 1.3, subAdj);
+        if (Math.abs(subAdj) >= 0.2) applyStereoBiquad(draft, 'peaking', 55, 1.3, subAdj);
+        if (Math.abs(kickAdj) >= 0.2) applyStereoBiquad(draft, 'peaking', kickFocusHz, 1.6, kickAdj);
       }
     );
   } else {
     pushBypass(
       'kick-bass-balance',
       'Kick & Bass Balance / Sidechain',
-      `Kick & Bass dengesi doğal (${currentAnalysis.kickBassRatioDb.toFixed(1)} dB) — bozulmadı`
+      planKb?.reason ?? `Kick & Bass dengesi doğal (${currentAnalysis.kickBassRatioDb.toFixed(1)} dB) — bozulmadı`
     );
   }
 
@@ -256,17 +274,15 @@ export function runMixingEngine(
       'Mid 1.6 kHz +0.7 dB (Üst frekans sertlik korumalı)',
       'Vokal doğallığı korunarak miks içinde dengelendi',
       (draft) => {
-        const midEq = designBiquad('peaking', draft.sampleRate, 1600, 1.2, 0.7);
-        const mid = new Float32Array(draft.left.length);
-        const side = new Float32Array(draft.left.length);
+        const { b0, b1, b2, a1, a2 } = designBiquad('peaking', draft.sampleRate, 1600, 1.2, 0.7);
+        let x1 = 0, x2 = 0, y1 = 0, y2 = 0;
         for (let i = 0; i < draft.left.length; i++) {
-          mid[i] = 0.5 * (draft.left[i] + draft.right[i]);
-          side[i] = 0.5 * (draft.left[i] - draft.right[i]);
-        }
-        const midEqd = applyBiquadCopy(mid, midEq);
-        for (let i = 0; i < draft.left.length; i++) {
-          draft.left[i] = midEqd[i] + side[i];
-          draft.right[i] = midEqd[i] - side[i];
+          const mid = Math.fround(0.5 * (draft.left[i] + draft.right[i]));
+          const side = Math.fround(0.5 * (draft.left[i] - draft.right[i]));
+          const midEqd = Math.fround(b0 * mid + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2);
+          x2 = x1; x1 = mid; y2 = y1; y1 = midEqd;
+          draft.left[i] = midEqd + side;
+          draft.right[i] = midEqd - side;
         }
       }
     );
@@ -280,43 +296,72 @@ export function runMixingEngine(
     );
   }
 
-  // 5. 3-Band Multiband Compression (Conditional — only for excessively spiky / unglued dynamics DR > 14.5)
-  const needsMultiband = currentAnalysis.dynamicRangeDr > 14.5 || currentAnalysis.crestFactorDb > 16.0;
+  // 5. 3-Band Multiband Compression (RMS-anchored & Decision Plan driven; never squashes natural DR 10-14 mixes)
+  const planMb = decisionPlan?.dspOverrides.multibandComp;
+  const needsMultiband = planMb
+    ? planMb.enabled && (currentAnalysis.dynamicRangeDr > 14.0 || currentAnalysis.crestFactorDb > 15.5)
+    : currentAnalysis.dynamicRangeDr > 14.5 || currentAnalysis.crestFactorDb > 16.0;
   if (needsMultiband) {
+    const lowThr = planMb?.lowThresholdDb ?? -15;
+    const midThr = planMb?.midThresholdDb ?? -17;
+    const highThr = planMb?.highThresholdDb ?? -21;
+    const lowRat = planMb?.lowRatio ?? 1.35;
+    const midRat = planMb?.midRatio ?? 1.25;
+    const highRat = planMb?.highRatio ?? 1.3;
     runGuarded(
       'multiband-comp',
       'Multiband Compression',
-      `Aşırı geniş dinamik dalgalanma (DR ${currentAnalysis.dynamicRangeDr.toFixed(1)}) — çok hafif 3 bantlı dengeleme`,
-      'Crossover 200 Hz / 3.4 kHz · Şeffaf Oran 1.35:1 / 1.25:1 / 1.3:1',
-      'Dinamik canlılığı koruyarak hafif bant tutarlılığı sağlandı',
+      planMb?.reason ?? `Aşırı geniş dinamik dalgalanma (DR ${currentAnalysis.dynamicRangeDr.toFixed(1)}) — çok hafif 3 bantlı dengeleme`,
+      `Crossover 200 Hz / 3.4 kHz · Thr ${lowThr}/${midThr}/${highThr} dB · ${lowRat}:1 / ${midRat}:1 / ${highRat}:1`,
+      'Dinamik canlılığı koruyarak parçanın RMS seviyesine uyarlı hafif bant tutarlılığı sağlandı',
       (draft) => {
         const lpLow = designBiquad('lowpass', draft.sampleRate, 200, 0.7071, 0);
         const lpMid = designBiquad('lowpass', draft.sampleRate, 3400, 0.7071, 0);
+        const sr = draft.sampleRate;
 
-        const lowL = applyBiquadCopy(draft.left, lpLow);
-        const lowR = applyBiquadCopy(draft.right, lpLow);
-        const belowHighL = applyBiquadCopy(draft.left, lpMid);
-        const belowHighR = applyBiquadCopy(draft.right, lpMid);
+        const atkL = Math.exp(-1 / (sr * 0.028)), relL = Math.exp(-1 / (sr * 0.14));
+        const atkM = Math.exp(-1 / (sr * 0.02)), relM = Math.exp(-1 / (sr * 0.12));
+        const atkH = Math.exp(-1 / (sr * 0.012)), relH = Math.exp(-1 / (sr * 0.09));
+        let envL = -90, envM = -90, envH = -90;
 
-        const midL = new Float32Array(draft.left.length);
-        const midR = new Float32Array(draft.left.length);
-        const highL = new Float32Array(draft.left.length);
-        const highR = new Float32Array(draft.left.length);
-
-        for (let i = 0; i < draft.left.length; i++) {
-          midL[i] = belowHighL[i] - lowL[i];
-          midR[i] = belowHighR[i] - lowR[i];
-          highL[i] = draft.left[i] - belowHighL[i];
-          highR[i] = draft.right[i] - belowHighR[i];
-        }
-
-        compressBand(lowL, lowR, draft.sampleRate, -15, 1.35, 28, 140, 0.0);
-        compressBand(midL, midR, draft.sampleRate, -17, 1.25, 20, 120, 0.0);
-        compressBand(highL, highR, draft.sampleRate, -21, 1.3, 12, 90, 0.0);
+        let lx1L = 0, lx2L = 0, ly1L = 0, ly2L = 0;
+        let lx1R = 0, lx2R = 0, ly1R = 0, ly2R = 0;
+        let mx1L = 0, mx2L = 0, my1L = 0, my2L = 0;
+        let mx1R = 0, mx2R = 0, my1R = 0, my2R = 0;
 
         for (let i = 0; i < draft.left.length; i++) {
-          draft.left[i] = lowL[i] + midL[i] + highL[i];
-          draft.right[i] = lowR[i] + midR[i] + highR[i];
+          const xL = draft.left[i];
+          const xR = draft.right[i];
+
+          const lowL = Math.fround(lpLow.b0 * xL + lpLow.b1 * lx1L + lpLow.b2 * lx2L - lpLow.a1 * ly1L - lpLow.a2 * ly2L);
+          lx2L = lx1L; lx1L = xL; ly2L = ly1L; ly1L = lowL;
+          const lowR = Math.fround(lpLow.b0 * xR + lpLow.b1 * lx1R + lpLow.b2 * lx2R - lpLow.a1 * ly1R - lpLow.a2 * ly2R);
+          lx2R = lx1R; lx1R = xR; ly2R = ly1R; ly1R = lowR;
+
+          const bhL = Math.fround(lpMid.b0 * xL + lpMid.b1 * mx1L + lpMid.b2 * mx2L - lpMid.a1 * my1L - lpMid.a2 * my2L);
+          mx2L = mx1L; mx1L = xL; my2L = my1L; my1L = bhL;
+          const bhR = Math.fround(lpMid.b0 * xR + lpMid.b1 * mx1R + lpMid.b2 * mx2R - lpMid.a1 * my1R - lpMid.a2 * my2R);
+          mx2R = mx1R; mx1R = xR; my2R = my1R; my1R = bhR;
+
+          const midL = Math.fround(bhL - lowL);
+          const midR = Math.fround(bhR - lowR);
+          const highL = Math.fround(xL - bhL);
+          const highR = Math.fround(xR - bhR);
+
+          const inL = linearToDb(Math.max(Math.abs(lowL), Math.abs(lowR)));
+          envL = inL > envL ? atkL * envL + (1 - atkL) * inL : relL * envL + (1 - relL) * inL;
+          const gL = envL > lowThr ? dbToLinear((lowThr - envL) * (1 - 1 / lowRat)) : 1;
+
+          const inM = linearToDb(Math.max(Math.abs(midL), Math.abs(midR)));
+          envM = inM > envM ? atkM * envM + (1 - atkM) * inM : relM * envM + (1 - relM) * inM;
+          const gM = envM > midThr ? dbToLinear((midThr - envM) * (1 - 1 / midRat)) : 1;
+
+          const inH = linearToDb(Math.max(Math.abs(highL), Math.abs(highR)));
+          envH = inH > envH ? atkH * envH + (1 - atkH) * inH : relH * envH + (1 - relH) * inH;
+          const gH = envH > highThr ? dbToLinear((highThr - envH) * (1 - 1 / highRat)) : 1;
+
+          draft.left[i] = lowL * gL + midL * gM + highL * gH;
+          draft.right[i] = lowR * gL + midR * gM + highR * gH;
         }
       }
     );
@@ -324,7 +369,7 @@ export function runMixingEngine(
     pushBypass(
       'multiband-comp',
       'Multiband Compression',
-      `Dinamik aralık doğal ve sağlıklı (DR ${currentAnalysis.dynamicRangeDr.toFixed(1)}) — gereksiz sıkıştırma yapılmadı`
+      planMb?.reason ?? `Dinamik aralık doğal ve sağlıklı (DR ${currentAnalysis.dynamicRangeDr.toFixed(1)}) — gereksiz sıkıştırma yapılmadı`
     );
   }
 
@@ -338,14 +383,21 @@ export function runMixingEngine(
       '2.8:1 Paralel Bus · %8 Wet Blend',
       'Transientleri ezmeden hafif gövde yoğunluğu eklendi',
       (draft) => {
-        const parL = new Float32Array(draft.left);
-        const parR = new Float32Array(draft.right);
-        compressBand(parL, parR, draft.sampleRate, -26, 2.8, 12, 100, 1.2);
+        const atk = Math.exp(-1 / (draft.sampleRate * 0.012));
+        const rel = Math.exp(-1 / (draft.sampleRate * 0.1));
+        const makeup = dbToLinear(1.2);
+        let envDb = -90;
         const wet = 0.08;
         const dry = 1 - wet;
         for (let i = 0; i < draft.left.length; i++) {
-          draft.left[i] = draft.left[i] * dry + parL[i] * wet;
-          draft.right[i] = draft.right[i] * dry + parR[i] * wet;
+          const xL = draft.left[i];
+          const xR = draft.right[i];
+          const inDb = linearToDb(Math.max(Math.abs(xL), Math.abs(xR)));
+          envDb = inDb > envDb ? atk * envDb + (1 - atk) * inDb : rel * envDb + (1 - rel) * inDb;
+          const gainDb = envDb > -26 ? (-26 - envDb) * (1 - 1 / 2.8) : 0;
+          const g = dbToLinear(gainDb) * makeup;
+          draft.left[i] = xL * dry + xL * g * wet;
+          draft.right[i] = xR * dry + xR * g * wet;
         }
       }
     );
@@ -353,45 +405,61 @@ export function runMixingEngine(
     pushBypass('parallel-comp', 'Parallel Compression', 'Dinamik yoğunluk yeterli — paralel sıkıştırma atlandı');
   }
 
-  // 7. Analog Saturation (Only when distortion is very low and track is significantly under-levelled)
-  const satActive = currentAnalysis.distortionEstimatePct < 1.0 && currentAnalysis.integratedLufs < -17.5;
+  // 7. Analog Saturation (Gain-compensated 1/drive unity small-signal warmth — zero unintended +2.3 dB level jump!)
+  const planSat = decisionPlan?.dspOverrides.harmonicSaturation;
+  const satActive = planSat
+    ? planSat.enabled && currentAnalysis.distortionEstimatePct < 1.2
+    : currentAnalysis.distortionEstimatePct < 1.0 && currentAnalysis.integratedLufs < -17.5;
   if (satActive) {
+    const drive = clamp(planSat?.drive ?? 1.08, 1.04, 1.22);
     runGuarded(
       'analog-saturation',
       'Analog Saturation',
-      'Düşük seviye & temiz headroom — şeffaf analog sıcaklık',
-      'Soft-Clip Tanh Drive ×1.04',
-      'Dinamik aralığı koruyarak çok hafif harmonik sıcaklık eklendi',
+      planSat?.reason ?? 'Düşük seviye & temiz headroom — kazanç telafili şeffaf analog sıcaklık',
+      `Soft-Clip Tanh Drive ×${drive.toFixed(2)} (0 dB küçük-sinyal telafili)`,
+      'Seviye sıçraması yaratmadan dinamik aralığı koruyan hafif harmonik sıcaklık eklendi',
       (draft) => {
-        const drive = 1.04;
-        const invNorm = 1 / Math.tanh(drive);
+        const unityScale = 1 / drive;
         for (let i = 0; i < draft.left.length; i++) {
-          draft.left[i] = Math.tanh(draft.left[i] * drive) * invNorm;
-          draft.right[i] = Math.tanh(draft.right[i] * drive) * invNorm;
+          draft.left[i] = Math.tanh(draft.left[i] * drive) * unityScale;
+          draft.right[i] = Math.tanh(draft.right[i] * drive) * unityScale;
         }
       }
     );
   } else {
-    pushBypass('analog-saturation', 'Analog Saturation', 'Doğal harmonik doku ve dinamikler korunuyor — ekstra satürasyon atlandı');
+    pushBypass(
+      'analog-saturation',
+      'Analog Saturation',
+      planSat?.reason ?? 'Doğal harmonik doku ve dinamikler korunuyor — ekstra satürasyon atlandı'
+    );
   }
 
-  // 8. Stereo Imaging — STRICTLY PHASE-SAFE!
-  // NEVER widen stereo if width is already healthy (>=22%) or phase correlation is < 0.82!
-  const stereoTooNarrow = currentAnalysis.stereoWidth < 22 && currentAnalysis.phaseCorrelation >= 0.82;
-  const stereoTooWideOrLowPhase = currentAnalysis.stereoWidth > 72 || currentAnalysis.lowEndPhaseCorrelation < 0.92;
+  // 8. Stereo Imaging — STRICTLY PHASE-SAFE & Decision Plan driven!
+  const planStereo = decisionPlan?.dspOverrides.stereoImaging;
+  const stereoTooWideOrLowPhase =
+    currentAnalysis.stereoWidth > 72 ||
+    currentAnalysis.lowEndPhaseCorrelation < 0.92 ||
+    planStereo?.mode === 'tighten';
+  const stereoTooNarrow =
+    !stereoTooWideOrLowPhase &&
+    (planStereo ? planStereo.mode === 'widen' : currentAnalysis.stereoWidth < 22) &&
+    currentAnalysis.phaseCorrelation >= 0.82 &&
+    currentAnalysis.stereoWidth < 22;
+  const monoXover = planStereo?.monoCrossoverHz ?? 130;
   if (stereoTooWideOrLowPhase) {
     runGuarded(
       'stereo-imaging',
       'Stereo Imaging (Phase & Mono Guard)',
-      `Alt frekans faz güvenliği (<140 Hz: ${currentAnalysis.lowEndPhaseCorrelation.toFixed(2)}) veya aşırı genişlik (%${currentAnalysis.stereoWidth.toFixed(0)})`,
-      '<130 Hz Mono Sabitleme + Kontrollü M/S Denge',
+      planStereo?.reason ?? `Alt frekans faz güvenliği (<140 Hz: ${currentAnalysis.lowEndPhaseCorrelation.toFixed(2)}) veya aşırı genişlik (%${currentAnalysis.stereoWidth.toFixed(0)})`,
+      `<${monoXover} Hz Mono Sabitleme + Kontrollü M/S Denge`,
       'Faz korelasyonu ve mono uyumluluk iyileştirildi',
       (draft) => {
-        monoMakerBelowHz(draft, 130);
+        monoMakerBelowHz(draft, monoXover);
         if (currentAnalysis.stereoWidth > 72) {
+          const sScale = clamp(planStereo?.sideScale ?? 0.86, 0.78, 0.94);
           for (let i = 0; i < draft.left.length; i++) {
             const m = 0.5 * (draft.left[i] + draft.right[i]);
-            const s = 0.5 * (draft.left[i] - draft.right[i]) * 0.86;
+            const s = 0.5 * (draft.left[i] - draft.right[i]) * sScale;
             draft.left[i] = m + s;
             draft.right[i] = m - s;
           }
@@ -399,33 +467,35 @@ export function runMixingEngine(
       }
     );
   } else if (stereoTooNarrow) {
+    const sideGain = clamp(planStereo?.sideScale ?? 1.14, 1.06, 1.16);
     runGuarded(
       'stereo-imaging',
       'Stereo Imaging',
-      `Stereo alan belirgin şekilde dar (%${currentAnalysis.stereoWidth.toFixed(0)}) ve faz yüksek (${currentAnalysis.phaseCorrelation.toFixed(2)})`,
-      '180 Hz üstü hafif M/S ×1.14 · <140 Hz Mono Kilitli',
+      planStereo?.reason ?? `Stereo alan belirgin şekilde dar (%${currentAnalysis.stereoWidth.toFixed(0)}) ve faz yüksek (${currentAnalysis.phaseCorrelation.toFixed(2)})`,
+      `180 Hz üstü hafif M/S ×${sideGain.toFixed(2)} · <140 Hz Mono Kilitli`,
       'Faz güvenliğini koruyarak dar stereo alanı hafifçe açıldı',
       (draft) => {
         const hpSide = designBiquad('highpass', draft.sampleRate, 180, 0.7071, 0);
-        const side = new Float32Array(draft.left.length);
-        const mid = new Float32Array(draft.left.length);
-        for (let i = 0; i < draft.left.length; i++) {
-          mid[i] = 0.5 * (draft.left[i] + draft.right[i]);
-          side[i] = 0.5 * (draft.left[i] - draft.right[i]);
-        }
-        const sideHigh = applyBiquadCopy(side, hpSide);
         const allpass = designBiquad('allpass', draft.sampleRate, 920, 0.7, 0);
-        const monoDecor = applyBiquadCopy(mid, allpass);
         const isNearMono = currentAnalysis.stereoWidth < 8;
+        let sx1 = 0, sx2 = 0, sy1 = 0, sy2 = 0;
+        let ax1 = 0, ax2 = 0, ay1 = 0, ay2 = 0;
 
         for (let i = 0; i < draft.left.length; i++) {
-          const lowSide = side[i] - sideHigh[i];
+          const mid = Math.fround(0.5 * (draft.left[i] + draft.right[i]));
+          const side = Math.fround(0.5 * (draft.left[i] - draft.right[i]));
+          const sideHigh = Math.fround(hpSide.b0 * side + hpSide.b1 * sx1 + hpSide.b2 * sx2 - hpSide.a1 * sy1 - hpSide.a2 * sy2);
+          sx2 = sx1; sx1 = side; sy2 = sy1; sy1 = sideHigh;
+          const monoDecor = Math.fround(allpass.b0 * mid + allpass.b1 * ax1 + allpass.b2 * ax2 - allpass.a1 * ay1 - allpass.a2 * ay2);
+          ax2 = ax1; ax1 = mid; ay2 = ay1; ay1 = monoDecor;
+
+          const lowSide = side - sideHigh;
           const enhancedSide =
             lowSide * 0.65 +
-            sideHigh[i] * 1.14 +
-            (isNearMono ? (monoDecor[i] - mid[i]) * 0.1 : 0);
-          draft.left[i] = mid[i] + enhancedSide;
-          draft.right[i] = mid[i] - enhancedSide;
+            sideHigh * sideGain +
+            (isNearMono ? (monoDecor - mid) * 0.1 : 0);
+          draft.left[i] = mid + enhancedSide;
+          draft.right[i] = mid - enhancedSide;
         }
       },
       { allowPhaseDropMax: 0.025 }
@@ -434,7 +504,7 @@ export function runMixingEngine(
     pushBypass(
       'stereo-imaging',
       'Stereo Imaging',
-      `Stereo genişliği (%${currentAnalysis.stereoWidth.toFixed(0)}) ve faz (${currentAnalysis.phaseCorrelation.toFixed(3)}) zaten dengeli — gereksiz genişletme uygulanmadı`
+      planStereo?.reason ?? `Stereo genişliği (%${currentAnalysis.stereoWidth.toFixed(0)}) ve faz (${currentAnalysis.phaseCorrelation.toFixed(3)}) zaten dengeli — gereksiz genişletme uygulanmadı`
     );
   }
 
@@ -456,6 +526,24 @@ export function runMixingEngine(
       'Bus Processing & Reverb Control',
       `Dinamik bütünlük zaten doğal (DR ${currentAnalysis.dynamicRangeDr.toFixed(1)}) — gereksiz bus sıkıştırma atlandı`
     );
+  }
+
+  // 10. Optional Stage 3 User Mixing Controls (strictly no-op when omitted or neutral)
+  if (userControls && (userControls.bypass || hasActiveMixingUserControls(userControls))) {
+    const beforeSnap = captureModuleMetrics(currentAnalysis);
+    const userRes = applyMixingUserControls(currentBuf, userControls);
+    currentBuf = userRes.buffer;
+    if (userRes.appliedCount > 0) {
+      currentAnalysis = analyzeAudioBuffer(currentBuf, { fastMode: false });
+    }
+    const afterSnap = captureModuleMetrics(currentAnalysis);
+    for (const m of userRes.modules) {
+      modules.push({
+        ...m,
+        beforeMetrics: beforeSnap,
+        afterMetrics: afterSnap,
+      });
+    }
   }
 
   return {

@@ -3,10 +3,12 @@ import {
   clamp,
   cloneBuffer,
   dbToLinear,
+  designBiquad,
   linearToDb,
   measureLufsAndLra,
   measureTruePeakDbtp,
 } from './fft';
+import { analyzeAudioBuffer } from './analysisEngine';
 import {
   getMasteringProfile,
   MASTERING_QUALITY_POLICY,
@@ -14,9 +16,15 @@ import {
 } from './masteringProfiles';
 import { captureModuleMetrics, runModuleWithSelectiveRollback } from './moduleGuard';
 import { monoMakerBelowHz } from './repairEngine';
+import {
+  applyMasteringUserControls,
+  hasActiveMasteringUserControls,
+  type MasteringControlsState,
+} from './studioControls';
 import type {
   AnalysisReport,
   GenreId,
+  MasteringDecisionPlan,
   MasteringProfile,
   MasteringResult,
   ModuleExecutionLog,
@@ -41,7 +49,10 @@ export function applyTruePeakLimiter(
   const releaseCoeff = Math.exp(-1 / (buf.sampleRate * 0.085));
   const n = buf.left.length;
 
-  const peakEnv = new Float32Array(n);
+  let gain = 1.0;
+  let minGain = 1.0;
+
+  // Compute lookahead window peak inline before mutating index i (j >= i is unmodified) — zero peakEnv allocation
   for (let i = 0; i < n; i++) {
     let maxWin = Math.max(Math.abs(buf.left[i]), Math.abs(buf.right[i]));
     const end = Math.min(n - 1, i + lookahead);
@@ -49,14 +60,8 @@ export function applyTruePeakLimiter(
       const p = Math.max(Math.abs(buf.left[j]), Math.abs(buf.right[j]));
       if (p > maxWin) maxWin = p;
     }
-    peakEnv[i] = maxWin;
-  }
 
-  let gain = 1.0;
-  let minGain = 1.0;
-
-  for (let i = 0; i < n; i++) {
-    const targetGain = peakEnv[i] > ceilingLin ? ceilingLin / peakEnv[i] : 1.0;
+    const targetGain = maxWin > ceilingLin ? ceilingLin / maxWin : 1.0;
     if (targetGain < gain) {
       gain = gain * 0.35 + targetGain * 0.65;
     } else {
@@ -110,6 +115,8 @@ export function runMasteringEngine(
     referenceComparison?: ReferenceComparison | null;
     strictRollback?: boolean;
     baselineAnalysis?: AnalysisReport;
+    decisionPlan?: MasteringDecisionPlan | null;
+    userControls?: MasteringControlsState | null;
   }
 ): MasteringResult {
   let currentBuf = cloneBuffer(source);
@@ -299,7 +306,106 @@ export function runMasteringEngine(
     pushBypass('master-reference-curve', 'Reference Tonal Matching', 'Referans eşleştirme kapalı — yalnızca parçanın kendi karakteri ve tür profili esas alındı');
   }
 
-  // 3. Stereo & Phase Optimization — NEVER widen healthy stereo! Improve low-end mono safety when needed.
+  // 3. Mid/Side Tonal EQ (Surgical Side HPF / Mid Clarity / Subtle Side Air / Width Drift Restoration)
+  const planMs = options.decisionPlan?.dspOverrides.midSideEq;
+  const widthDriftFromSource = currentAnalysis.stereoWidth - sourceBaseline.stereoWidth;
+  const needsWidthDriftRestore = sourceBaseline.stereoWidth >= 24 && widthDriftFromSource > 3.0;
+  const msSideHpfHz = Math.max(
+    planMs?.sideHpfHz ?? (currentAnalysis.lowEndPhaseCorrelation < 0.94 ? tuning.lowEndMonoCrossoverHz : 0),
+    needsWidthDriftRestore ? tuning.lowEndMonoCrossoverHz : 0
+  );
+  const msSideBalanceScale = needsWidthDriftRestore
+    ? Number(clamp(1 - (widthDriftFromSource - 2.0) * 0.032, 0.88, 0.96).toFixed(3))
+    : 1.0;
+  const msMidPresenceDb =
+    planMs && currentAnalysis.vocalHarshnessIndexDb < tuning.vocalHarshGuardDb
+      ? planMs.midPresenceDb
+      : 0;
+  const msSideAirDb =
+    planMs &&
+    !needsWidthDriftRestore &&
+    currentAnalysis.stereoWidth < 26 &&
+    currentAnalysis.phaseCorrelation >= 0.85 &&
+    !vocalHarshRisk
+      ? planMs.sideAirDb
+      : 0;
+  const msEqNeeded =
+    msSideHpfHz > 0 ||
+    msSideBalanceScale < 0.995 ||
+    Math.abs(msMidPresenceDb) >= 0.2 ||
+    Math.abs(msSideAirDb) >= 0.2;
+
+  if (msEqNeeded) {
+    const msParams = [
+      msSideHpfHz > 0 ? `Side HPF ${msSideHpfHz} Hz` : null,
+      msSideBalanceScale < 0.995 ? `Side Denge ×${msSideBalanceScale.toFixed(2)}` : null,
+      Math.abs(msMidPresenceDb) >= 0.2 ? `Mid ${planMs?.midPresenceHz ?? 2200} Hz +${msMidPresenceDb.toFixed(2)} dB` : null,
+      Math.abs(msSideAirDb) >= 0.2 ? `Side 9.5 kHz +${msSideAirDb.toFixed(2)} dB` : null,
+    ]
+      .filter(Boolean)
+      .join(' · ');
+
+    runGuarded(
+      'master-mid-side-eq',
+      'Mid/Side Tonal EQ',
+      needsWidthDriftRestore
+        ? `Mono onarım sonrası yan/orta oranı +${widthDriftFromSource.toFixed(1)}% kaydı — kaynak stereo dengesi korunuyor`
+        : (planMs?.reason ?? 'Mid/Side kanal dengesinde hedefli alt-yan temizliği veya orta netleştirme'),
+      msParams,
+      'Yapay stereo genişletme olmadan Mid/Side tonal ayrımı ve alt-bas faz güvenliği güçlendirildi',
+      (draft) => {
+        const len = draft.left.length;
+        const hp = msSideHpfHz > 0 ? designBiquad('highpass', draft.sampleRate, msSideHpfHz, 0.7071, 0) : null;
+        const midPeak =
+          Math.abs(msMidPresenceDb) >= 0.2
+            ? designBiquad('peaking', draft.sampleRate, planMs?.midPresenceHz ?? 2200, 1.2, msMidPresenceDb)
+            : null;
+        const sideShelf =
+          Math.abs(msSideAirDb) >= 0.2
+            ? designBiquad('highshelf', draft.sampleRate, 9500, 0.7071, msSideAirDb)
+            : null;
+
+        let hx1 = 0, hx2 = 0, hy1 = 0, hy2 = 0;
+        let mx1 = 0, mx2 = 0, my1 = 0, my2 = 0;
+        let sx1 = 0, sx2 = 0, sy1 = 0, sy2 = 0;
+
+        for (let i = 0; i < len; i++) {
+          let m = Math.fround(0.5 * (draft.left[i] + draft.right[i]));
+          let s = Math.fround(0.5 * (draft.left[i] - draft.right[i]));
+
+          if (hp) {
+            const y = Math.fround(hp.b0 * s + hp.b1 * hx1 + hp.b2 * hx2 - hp.a1 * hy1 - hp.a2 * hy2);
+            hx2 = hx1; hx1 = s; hy2 = hy1; hy1 = y;
+            s = y;
+          }
+          if (msSideBalanceScale < 0.995) {
+            s = Math.fround(s * msSideBalanceScale);
+          }
+          if (midPeak) {
+            const y = Math.fround(midPeak.b0 * m + midPeak.b1 * mx1 + midPeak.b2 * mx2 - midPeak.a1 * my1 - midPeak.a2 * my2);
+            mx2 = mx1; mx1 = m; my2 = my1; my1 = y;
+            m = y;
+          }
+          if (sideShelf) {
+            const y = Math.fround(sideShelf.b0 * s + sideShelf.b1 * sx1 + sideShelf.b2 * sx2 - sideShelf.a1 * sy1 - sideShelf.a2 * sy2);
+            sx2 = sx1; sx1 = s; sy2 = sy1; sy1 = y;
+            s = y;
+          }
+
+          draft.left[i] = m + s;
+          draft.right[i] = m - s;
+        }
+      }
+    );
+  } else {
+    pushBypass(
+      'master-mid-side-eq',
+      'Mid/Side Tonal EQ',
+      planMs?.reason ?? 'Mid ve Side tonal dengesi doğal — ek M/S EQ uygulanmadı'
+    );
+  }
+
+  // 4. Stereo & Phase Optimization — NEVER widen healthy stereo! Improve low-end mono safety when needed.
   const lowPhaseNeedsTightening = currentAnalysis.lowEndPhaseCorrelation < 0.94;
   if (lowPhaseNeedsTightening) {
     runGuarded(
@@ -320,51 +426,60 @@ export function runMasteringEngine(
     );
   }
 
-  // 4. Harmonic Enhancement (Skipped unless track is very quiet & low-distortion so peaks/DR aren't shaved)
-  const needsHarmonics = currentAnalysis.distortionEstimatePct < 1.0 && currentAnalysis.integratedLufs < -17.5;
+  // 5. Gain-Compensated Harmonic Enhancement (Small-signal unity 1/drive — zero unintended +2.3 dB level boost!)
+  const planHarmonic = options.decisionPlan?.dspOverrides.harmonicSaturation;
+  const needsHarmonics = planHarmonic
+    ? planHarmonic.enabled && currentAnalysis.distortionEstimatePct < 1.2 && currentAnalysis.integratedLufs < -17.0
+    : currentAnalysis.distortionEstimatePct < 1.0 && currentAnalysis.integratedLufs < -17.5;
   if (needsHarmonics) {
-    const drive = 1 + profile.harmonicDrive * 0.25 * adapt;
+    const drive = clamp(planHarmonic?.drive ?? 1 + profile.harmonicDrive * 0.8 * adapt, 1.04, 1.2);
     runGuarded(
       'master-harmonic',
       'Harmonic Enhancement',
-      'Düşük seviyeli ve düşük distorsiyonlu kayıtta şeffaf analog sıcaklık',
-      `Soft Harmonic Drive ×${drive.toFixed(2)}`,
-      'Dinamik aralığı koruyarak çok hafif analog sıcaklık eklendi',
+      planHarmonic?.reason ?? 'Düşük seviyeli ve düşük distorsiyonlu kayıtta kazanç telafili şeffaf analog sıcaklık',
+      `Soft Harmonic Drive ×${drive.toFixed(2)} (0 dB küçük-sinyal telafili)`,
+      'Seviye sıçraması olmadan dinamik aralığı koruyan hafif analog sıcaklık eklendi',
       (draft) => {
-        const invDrive = 1 / Math.tanh(drive);
+        const unityScale = 1 / drive;
         for (let i = 0; i < draft.left.length; i++) {
-          draft.left[i] = Math.tanh(draft.left[i] * drive) * invDrive;
-          draft.right[i] = Math.tanh(draft.right[i] * drive) * invDrive;
+          draft.left[i] = Math.tanh(draft.left[i] * drive) * unityScale;
+          draft.right[i] = Math.tanh(draft.right[i] * drive) * unityScale;
         }
       }
     );
   } else {
-    pushBypass('master-harmonic', 'Harmonic Enhancement', 'Doğal dinamikler ve harmonik doku korunuyor — ek drive atlandı');
+    pushBypass(
+      'master-harmonic',
+      'Harmonic Enhancement',
+      planHarmonic?.reason ?? 'Doğal dinamikler ve harmonik doku korunuyor — ek drive atlandı'
+    );
   }
 
-  // 5 & 6. Source-Adaptive Loudness Optimization (~-14 LUFS) + 4x Oversampled True Peak Limiter (-1.2 dBTP)
+  const userControls = options.userControls;
+  const userMasteringBypassed = Boolean(userControls?.bypass);
+  const userLimiterBypassed = Boolean(userControls && (userControls.bypass || userControls.limiter.bypass));
+  const effectiveCeilingDbtp =
+    userControls && !userControls.bypass && !userControls.limiter.bypass
+      ? clamp(userControls.limiter.ceilingDbtp, -3.0, -0.3)
+      : MASTERING_QUALITY_POLICY.ceilingDbtp;
+
+  // 5 & 6. Source-Adaptive Loudness Optimization (~-14 LUFS) + 4x Oversampled True Peak Limiter
   const preLufs = measureLufsAndLra(currentBuf).integratedLufs;
   const prePeak = measureTruePeakDbtp(currentBuf);
 
-  // Adapt target to the source track's natural loudness & dynamic character (default ~-14 LUFS).
-  // Never force an already-balanced ~-14 LUFS track up to -10 LUFS!
   let adaptiveTargetLufs = profile.targetLufs;
   if (currentAnalysis.dynamicRangeDr >= 11.5) {
-    // High dynamic range tracks deserve gentler target around -14.0 LUFS to preserve transient punch
     adaptiveTargetLufs = Math.min(adaptiveTargetLufs, -14.0);
   }
   if (preLufs >= -15.2 && preLufs <= -12.8) {
-    // Already in the healthy streaming/mastering loudness zone: cap any upward move to <= +0.5 dB
     adaptiveTargetLufs = Math.min(adaptiveTargetLufs, preLufs + 0.5);
   } else if (preLufs > -12.8) {
-    // Source is already louder than streaming target: never push louder, only ensure clean -1.2 dBTP headroom
     adaptiveTargetLufs = preLufs;
   }
 
   const rawNeededGainDb = adaptiveTargetLufs - preLufs;
-  const availableCleanHeadroomDb = profile.ceilingDbtp - prePeak;
+  const availableCleanHeadroomDb = effectiveCeilingDbtp - prePeak;
 
-  // Dynamic Range Protection: identical technical ceiling across all profiles from MASTERING_QUALITY_POLICY
   const maxAllowedLimiterGrDb = clamp(
     MASTERING_QUALITY_POLICY.maxLimiterGainReductionDb + 0.25 - options.preserveCharacterWeight * 0.55,
     0.55,
@@ -377,16 +492,17 @@ export function runMasteringEngine(
 
   let maxLimiterGr = 0;
   let postPeak = prePeak;
-  const needsPeakCeilingGuard = prePeak > MASTERING_QUALITY_POLICY.ceilingDbtp - 0.05;
-  const needsLevelAdjustment = Math.abs(desiredGainDb) >= 0.15 || needsPeakCeilingGuard;
+  const needsPeakCeilingGuard = prePeak > effectiveCeilingDbtp - 0.05;
+  const needsLevelAdjustment =
+    !userLimiterBypassed && (Math.abs(desiredGainDb) >= 0.15 || needsPeakCeilingGuard);
 
   let loudnessAccepted = true;
   if (needsLevelAdjustment) {
     loudnessAccepted = runGuarded(
       'master-loudness-limiter',
       'Loudness Optimization & 4x True Peak Limiter',
-      `ITU-R BS.1770-4 adaptif hedef ${adaptiveTargetLufs.toFixed(1)} LUFS · 4x OS tavan ${MASTERING_QUALITY_POLICY.ceilingDbtp.toFixed(1)} dBTP (DR korumalı)`,
-      `Kazanç ${desiredGainDb >= 0 ? '+' : ''}${desiredGainDb.toFixed(1)} dB · Lookahead 3 ms Limiter (${MASTERING_QUALITY_POLICY.ceilingDbtp.toFixed(1)} dBTP)`,
+      `ITU-R BS.1770-4 adaptif hedef ${adaptiveTargetLufs.toFixed(1)} LUFS · 4x OS tavan ${effectiveCeilingDbtp.toFixed(1)} dBTP (DR korumalı)`,
+      `Kazanç ${desiredGainDb >= 0 ? '+' : ''}${desiredGainDb.toFixed(1)} dB · Lookahead 3 ms Limiter (${effectiveCeilingDbtp.toFixed(1)} dBTP)`,
       'Gereksiz loudness artışı ve limiter baskısı olmadan güvenli True Peak elde edildi',
       (draft) => {
         if (Math.abs(desiredGainDb) >= 0.05) {
@@ -396,12 +512,12 @@ export function runMasteringEngine(
             draft.right[i] *= gainLin;
           }
         }
-        const lim = applyTruePeakLimiter(draft, MASTERING_QUALITY_POLICY.ceilingDbtp);
+        const lim = applyTruePeakLimiter(draft, effectiveCeilingDbtp);
         maxLimiterGr = lim.maxGainReductionDb;
         postPeak = measureTruePeakDbtp(draft);
       },
       {
-        enforceTruePeakCeiling: MASTERING_QUALITY_POLICY.ceilingDbtp,
+        enforceTruePeakCeiling: effectiveCeilingDbtp,
         allowDrDropMax: MASTERING_QUALITY_POLICY.maxDrLoss,
       }
     );
@@ -409,9 +525,8 @@ export function runMasteringEngine(
     if (loudnessAccepted && modules[modules.length - 1]?.active) {
       modules[modules.length - 1].parameters = `Kazanç ${desiredGainDb >= 0 ? '+' : ''}${desiredGainDb.toFixed(1)} dB · Maks GR -${maxLimiterGr.toFixed(1)} dB · 4x TP ${postPeak.toFixed(2)} dBTP`;
     } else if (!loudnessAccepted) {
-      // Safe fallback: apply ONLY transparent ceiling guard without pushing loudness gain
       const safeBuf = cloneBuffer(currentBuf);
-      const lim = applyTruePeakLimiter(safeBuf, MASTERING_QUALITY_POLICY.ceilingDbtp);
+      const lim = applyTruePeakLimiter(safeBuf, effectiveCeilingDbtp);
       maxLimiterGr = lim.maxGainReductionDb;
       currentBuf = safeBuf;
     }
@@ -419,14 +534,37 @@ export function runMasteringEngine(
     pushBypass(
       'master-loudness-limiter',
       'Loudness Optimization & 4x True Peak Limiter',
-      `Loudness (${preLufs.toFixed(1)} LUFS) ve 4x True Peak (${prePeak.toFixed(2)} dBTP ≤ ${MASTERING_QUALITY_POLICY.ceilingDbtp.toFixed(1)} dBTP) zaten ideal — gereksiz kazanç/limiter uygulanmadı`
+      userLimiterBypassed
+        ? 'Kullanıcı Mastering Limiter Bypass aktif — otomatik sınırlayıcı devreden çıkarıldı'
+        : `Loudness (${preLufs.toFixed(1)} LUFS) ve 4x True Peak (${prePeak.toFixed(2)} dBTP ≤ ${effectiveCeilingDbtp.toFixed(1)} dBTP) zaten ideal — gereksiz kazanç/limiter uygulanmadı`
     );
+  }
+
+  // 7. Optional Stage 3 User Mastering Rack Controls (strictly no-op when omitted or neutral)
+  if (userControls && (userMasteringBypassed || hasActiveMasteringUserControls(userControls))) {
+    const beforeSnap = captureModuleMetrics(currentAnalysis);
+    const userRes = applyMasteringUserControls(currentBuf, userControls);
+    currentBuf = userRes.buffer;
+    if (userRes.limiterGainReductionDb > maxLimiterGr) {
+      maxLimiterGr = userRes.limiterGainReductionDb;
+    }
+    if (userRes.appliedCount > 0) {
+      currentAnalysis = analyzeAudioBuffer(currentBuf, { fastMode: false });
+    }
+    const afterSnap = captureModuleMetrics(currentAnalysis);
+    for (const m of userRes.modules) {
+      modules.push({
+        ...m,
+        beforeMetrics: beforeSnap,
+        afterMetrics: afterSnap,
+      });
+    }
   }
 
   const effectiveProfile: MasteringProfile = {
     ...profile,
     targetLufs: Number(adaptiveTargetLufs.toFixed(1)),
-    ceilingDbtp: MASTERING_QUALITY_POLICY.ceilingDbtp,
+    ceilingDbtp: effectiveCeilingDbtp,
   };
 
   const eqDeltaSum = Math.abs(subGain) + Math.abs(kickGain) + Math.abs(lowMidGain) + Math.abs(presGain) + Math.abs(airGain);

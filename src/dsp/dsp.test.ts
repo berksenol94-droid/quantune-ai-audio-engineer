@@ -11,9 +11,11 @@ import {
   prepareFinalMasterBuffer,
   verifyWav24BitHeader,
 } from './exportEngine';
+import { buildMasteringDecisionPlan } from './decisionEngine';
 import { computeAveragedSpectrum, dbToLinear, measureLufsAndLra, measureTruePeakDbtp } from './fft';
 import { MASTERING_PROFILES, MASTERING_QUALITY_POLICY, runMasteringEngine } from './masteringEngine';
 import { buildSharedProfilesSnapshot } from './masteringProfiles';
+import { runMixingEngine } from './mixingEngine';
 import { runModuleWithSelectiveRollback } from './moduleGuard';
 import { runOneClickPipeline } from './orchestrator';
 import { evaluateStageGate, runIndependentQualityAudit } from './qualityControlEngine';
@@ -712,3 +714,171 @@ test('Failed QC strictly blocks final WAV export in One-Click Orchestrator', asy
   assert.equal(result.finalWavBytes, null, 'Failed QC must strictly prevent finalWavBytes allocation');
   assert.equal(result.steps[10].status, 'error', 'Step 11 must report error / export blocked when QC fails');
 });
+
+test('Phase A — Professional Audio Intelligence measures subgenre, kick/bass clash, sibilance peak Hz, and 7 per-dimension confidences', () => {
+  const harshAfro = synthesizeDemoTrack('afro-house-harsh', 3.0, 44100);
+  const harshReport = analyzeAudioBuffer(harshAfro, { fastMode: false });
+  assert.ok(harshReport.intelligence, 'Full analysis must populate intelligence report');
+  assert.equal(harshReport.intelligence.dimensionConfidences.length, 7, 'Must report 7 per-dimension confidence scores');
+  for (const dc of harshReport.intelligence.dimensionConfidences) {
+    assert.ok(dc.confidencePct >= 0 && dc.confidencePct <= 100, `Confidence out of range for ${dc.dimension}`);
+    assert.ok(['Yüksek', 'Orta', 'Düşük'].includes(dc.level));
+  }
+  assert.ok(harshReport.intelligence.subgenre.length > 0, 'Subgenre must be classified');
+  assert.ok(
+    harshReport.intelligence.sibilance.peakSibilanceHz >= 6200 &&
+      harshReport.intelligence.sibilance.peakSibilanceHz <= 7400,
+    `Expected peak sibilance near 6.8 kHz on afro-house-harsh, got ${harshReport.intelligence.sibilance.peakSibilanceHz} Hz`
+  );
+  assert.ok(Number.isFinite(harshReport.intelligence.kickBassClash.clashScore));
+  assert.ok(Number.isFinite(harshReport.intelligence.subBassControl.subsonicRatioDb));
+
+  // Pure sine wave must produce explicit uncertainty warnings
+  const sineReport = analyzeAudioBuffer(makeSine(440, 0.35, 2.5, 44100), { fastMode: false });
+  assert.ok(sineReport.intelligence, 'Pure sine analysis must populate intelligence report');
+  assert.ok(
+    sineReport.intelligence.uncertainDimensions.length >= 1,
+    'Pure sine wave must flag at least one uncertain dimension instead of fabricating certainty'
+  );
+});
+
+test('Phase B — Intelligent Mastering Decision Engine answers all 8 questions and generates distinct per-track plans', () => {
+  const settings: EngineSettings = {
+    chunkSizeFrames: 32768,
+    fastPreScanMode: false,
+    strictQcRollback: true,
+    preserveCharacterWeight: 0.65,
+    genreOverride: 'auto',
+    referenceMatchEnabled: false,
+    referenceStrengthPct: 55,
+    loudnessMatchedAB: true,
+    exportSampleRate: 48000,
+    ramBudgetGb: 8,
+  };
+
+  const harshAfroReport = analyzeAudioBuffer(synthesizeDemoTrack('afro-house-harsh', 3.0, 44100), { fastMode: false });
+  const cleanAfroReport = analyzeAudioBuffer(synthesizeGenreTestTrack('afro-house', { durationSec: 3.0 }), { fastMode: false });
+
+  const planHarsh = buildMasteringDecisionPlan(harshAfroReport, settings);
+  const planClean = buildMasteringDecisionPlan(cleanAfroReport, settings);
+
+  assert.equal(planHarsh.questions.length, 8, 'Decision Plan must answer all 8 questions');
+  assert.equal(planClean.questions.length, 8, 'Decision Plan must answer all 8 questions');
+  assert.notEqual(
+    planHarsh.fingerprint,
+    planClean.fingerprint,
+    'Two acoustically different tracks of the same genre must receive distinct plan fingerprints'
+  );
+  assert.equal(
+    planHarsh.dspOverrides.deEsser.enabled,
+    true,
+    'Harsh sibilant Afro House track must enable adaptive De-Esser in Decision Plan'
+  );
+  assert.ok(
+    planHarsh.dspOverrides.deEsser.maxCutDb > planClean.dspOverrides.deEsser.maxCutDb ||
+      planHarsh.dspOverrides.stereoImaging.mode !== planClean.dspOverrides.stereoImaging.mode ||
+      planHarsh.dspOverrides.tonalEq.presenceGainDb !== planClean.dspOverrides.tonalEq.presenceGainDb,
+    'Two different tracks must receive genuinely tailored DSP overrides'
+  );
+});
+
+test('Phase C — Level-Adaptive De-Esser, Gain-Compensated Saturation, and Mid/Side Tonal EQ work safely with 0 rollbacks on Savanna Pulse', async () => {
+  const settings: EngineSettings = {
+    chunkSizeFrames: 32768,
+    fastPreScanMode: false,
+    strictQcRollback: true,
+    preserveCharacterWeight: 0.65,
+    genreOverride: 'auto',
+    referenceMatchEnabled: false,
+    referenceStrengthPct: 55,
+    loudnessMatchedAB: true,
+    exportSampleRate: 48000,
+    ramBudgetGb: 8,
+  };
+
+  // 1. Level-Adaptive De-Esser must activate & measurably tame 6-12 kHz on quiet (-19.8 LUFS) afro-house-harsh
+  const harshBuf = synthesizeDemoTrack('afro-house-harsh', 3.0, 44100);
+  const harshBefore = analyzeAudioBuffer(harshBuf, { fastMode: false });
+  const harshPlan = buildMasteringDecisionPlan(harshBefore, settings);
+  const repaired = runRepairEngine(harshBuf, harshBefore, undefined, true, harshPlan);
+  const repairedAfter = analyzeAudioBuffer(repaired.buffer, { fastMode: false });
+  const deEsserLog = repaired.modules.find((m) => m.id === 'de-esser');
+  assert.ok(deEsserLog && deEsserLog.active === true, 'Level-adaptive De-Esser must activate on quiet sibilant track');
+  assert.ok(
+    repairedAfter.bands8.presence6k_12k < harshBefore.bands8.presence6k_12k - 0.15,
+    `Expected De-Esser to measurably reduce 6-12 kHz presence (${harshBefore.bands8.presence6k_12k} -> ${repairedAfter.bands8.presence6k_12k} dB)`
+  );
+
+  // 2. Full 12-step pipeline on afro-house-harsh (Savanna Pulse) passes with Mid/Side Tonal EQ logged & 0 rollbacks
+  const fullRes = await runOneClickPipeline({
+    fileName: 'savanna_pulse_test.wav',
+    sourceFormat: 'wav',
+    sourceBuffer: harshBuf,
+    settings,
+  });
+  assert.equal(fullRes.session.qcReport.approved, true, `Savanna Pulse QC failed: ${fullRes.session.qcReport.summary}`);
+  assert.equal(
+    fullRes.session.qcReport.rollbacks.length,
+    0,
+    `Expected 0 rollbacks on Savanna Pulse, got ${JSON.stringify(fullRes.session.qcReport.rollbacks)}`
+  );
+  const msMod = fullRes.session.masteringModules.find((m) => m.id === 'master-mid-side-eq');
+  assert.ok(msMod, 'Mid/Side Tonal EQ module must be logged in masteringModules');
+  assert.ok(
+    fullRes.session.afterAnalysis.phaseCorrelation >= fullRes.session.beforeAnalysis.phaseCorrelation - 0.01,
+    'Mid/Side Tonal EQ & Mastering chain must preserve or improve phase correlation'
+  );
+
+  // 3. Gain-compensated Analog Saturation (1 / drive) preserves small-signal unity (<= 0.25 dB LUFS drift)
+  const quietTrack = synthesizeDemoTrack('melodic-house-quiet', 2.0, 44100);
+  const quietBefore = analyzeAudioBuffer(quietTrack, { fastMode: true });
+  const forcedSatPlan = buildMasteringDecisionPlan(quietBefore, settings);
+  forcedSatPlan.dspOverrides.harmonicSaturation = { enabled: true, drive: 1.22, reason: 'Unity gain verification' };
+  const mixSat = runMixingEngine(quietTrack, quietBefore, undefined, false, quietBefore, forcedSatPlan);
+  const satMod = mixSat.modules.find((m) => m.id === 'analog-saturation');
+  assert.ok(
+    satMod && satMod.active === true && satMod.beforeMetrics && satMod.afterMetrics,
+    'Analog saturation must be active with before/after metrics for unity-gain verification'
+  );
+  const satLufsDrift = Math.abs(satMod.afterMetrics.integratedLufs - satMod.beforeMetrics.integratedLufs);
+  assert.ok(
+    satLufsDrift <= 0.25,
+    `Gain-compensated saturation must preserve small-signal unity (<= 0.25 dB), got drift ${satLufsDrift.toFixed(2)} dB`
+  );
+});
+
+test('Phase D — Independent Post-Export WAV Comparison measures RMS and 8-band spectral deltas accurately', async () => {
+  const source = synthesizeDemoTrack('first-light-benchmark', 3.0, 44100);
+  const settings: EngineSettings = {
+    chunkSizeFrames: 32768,
+    fastPreScanMode: false,
+    strictQcRollback: true,
+    preserveCharacterWeight: 0.65,
+    genreOverride: 'auto',
+    referenceMatchEnabled: false,
+    referenceStrengthPct: 55,
+    loudnessMatchedAB: true,
+    exportSampleRate: 48000,
+    ramBudgetGb: 8,
+  };
+
+  const result = await runOneClickPipeline({
+    fileName: 'phase_d_post_export.wav',
+    sourceFormat: 'wav',
+    sourceBuffer: source,
+    settings,
+  });
+
+  const cmp = result.session.postExportComparison;
+  assert.ok(cmp, 'Post-export comparison must exist');
+  assert.equal(cmp.withinTolerance, true);
+  assert.ok(typeof cmp.preExportRmsDb === 'number' && Number.isFinite(cmp.preExportRmsDb), 'preExportRmsDb must be finite');
+  assert.ok(typeof cmp.exportedRmsDb === 'number' && Number.isFinite(cmp.exportedRmsDb), 'exportedRmsDb must be finite');
+  assert.ok(
+    typeof cmp.rmsDeltaDb === 'number' && Math.abs(cmp.rmsDeltaDb) <= 0.35,
+    `Exported WAV RMS delta exceeded 0.35 dB: ${cmp.rmsDeltaDb}`
+  );
+  assert.ok(cmp.exportedBandDeltas && cmp.exportedBandDeltas.length === 8, 'Must include all 8 WAV band deltas');
+  assert.ok(result.session.decisionPlan && result.session.decisionPlan.questions.length === 8);
+});
+

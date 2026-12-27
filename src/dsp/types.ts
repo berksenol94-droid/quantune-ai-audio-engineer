@@ -86,6 +86,174 @@ export interface GenreFeatureBreakdown {
   stereoCharacter: string;
 }
 
+export type ConfidenceLevel = 'Yüksek' | 'Orta' | 'Düşük';
+
+export interface DimensionConfidence {
+  dimension: string;
+  valueSummary: string;
+  confidencePct: number;
+  level: ConfidenceLevel;
+  evidence: string;
+  uncertainWarning?: string;
+}
+
+export interface KickBassClashMetrics {
+  clashScore: number; // 0..100 (higher = stronger masking/overlap between sub & kick)
+  severity: 'Yok' | 'Hafif' | 'Orta' | 'Yüksek';
+  subEnergyDb: number;
+  kickEnergyDb: number;
+  subToKickRatioDb: number;
+  temporalOverlapPct: number; // 0..100 envelope overlap between 20-60 Hz and 60-120 Hz
+  recommendation: string;
+}
+
+export interface SubBassControlMetrics {
+  status: 'Dengeli' | 'Eksik' | 'Taşma / Rumble' | 'Faz Riskli';
+  subsonicRatioDb: number; // 15-30 Hz vs 30-65 Hz
+  lowEndPhaseCorrelation: number;
+  monoSafetyHz: number;
+  detail: string;
+}
+
+export interface SibilanceMetrics {
+  band5k_9kDb: number;
+  sibilanceIndexDb: number; // (5-9 kHz) - (500-2000 Hz)
+  peakSibilanceHz: number;
+  severity: 'Doğal' | 'Hafif' | 'Belirgin' | 'Sert';
+  detail: string;
+}
+
+export interface InstrumentSeparationMetrics {
+  separationScore: number; // 0..100
+  vocalClarityStatus: 'Belirgin' | 'Dengeli' | 'Maskeli' | 'Enstrümantal';
+  percussionClarityStatus: 'Keskin' | 'Doğal' | 'Yumuşak';
+  lowMidMaskingDb: number;
+  detail: string;
+}
+
+export interface AudioIntelligenceReport {
+  subgenre: string;
+  subgenreConfidencePct: number;
+  subgenreRationale: string;
+  dimensionConfidences: DimensionConfidence[];
+  uncertainDimensions: string[];
+  kickBassClash: KickBassClashMetrics;
+  subBassControl: SubBassControlMetrics;
+  sibilance: SibilanceMetrics;
+  instrumentSeparation: InstrumentSeparationMetrics;
+  harmonicComplexityScore: number; // 0..100
+  characterRisks: string[];
+}
+
+export interface DecisionQuestionAnswer {
+  index: number;
+  question: string;
+  verdict: string;
+  justification: string;
+  status: 'Müdahale Gerekli' | 'Koruma / Bypass' | 'Dikkat';
+}
+
+export interface PlannedModuleAction {
+  id: string;
+  name: string;
+  stage: 'repair' | 'mixing' | 'mastering';
+  action: 'active' | 'bypass';
+  priority: 'kritik' | 'önerilen' | 'opsiyonel' | 'bypass';
+  measurableTrigger: string;
+  rationale: string;
+  targetParameters: string;
+}
+
+export interface DecisionDspOverrides {
+  deEsser: {
+    enabled: boolean;
+    centerHz: number;
+    q: number;
+    maxCutDb: number;
+    adaptiveHeadroomDb: number;
+    reason: string;
+  };
+  deHarsher: {
+    enabled: boolean;
+    centerHz: number;
+    q: number;
+    maxCutDb: number;
+    adaptiveHeadroomDb: number;
+    reason: string;
+  };
+  kickBassBalance: {
+    enabled: boolean;
+    subAdjDb: number;
+    kickFocusHz: number;
+    kickAdjDb: number;
+    reason: string;
+  };
+  multibandComp: {
+    enabled: boolean;
+    lowThresholdDb: number;
+    midThresholdDb: number;
+    highThresholdDb: number;
+    lowRatio: number;
+    midRatio: number;
+    highRatio: number;
+    reason: string;
+  };
+  transientControl: {
+    enabled: boolean;
+    mode: 'enhance' | 'tame' | 'bypass';
+    strength: number;
+    reason: string;
+  };
+  harmonicSaturation: {
+    enabled: boolean;
+    drive: number;
+    reason: string;
+  };
+  midSideEq: {
+    enabled: boolean;
+    sideHpfHz: number;
+    midPresenceHz: number;
+    midPresenceDb: number;
+    sideAirDb: number;
+    reason: string;
+  };
+  stereoImaging: {
+    mode: 'tighten' | 'widen' | 'bypass';
+    monoCrossoverHz: number;
+    sideScale: number;
+    reason: string;
+  };
+  tonalEq: {
+    enabled: boolean;
+    subGainDb: number;
+    kickGainDb: number;
+    lowMidGainDb: number;
+    presenceGainDb: number;
+    airGainDb: number;
+    reason: string;
+  };
+  limiter: {
+    enabled: boolean;
+    targetLufs: number;
+    ceilingDbtp: number;
+    maxGrDb: number;
+    reason: string;
+  };
+}
+
+export interface MasteringDecisionPlan {
+  planId: string;
+  fingerprint: string;
+  genre: GenreId;
+  subgenre: string;
+  summary: string;
+  characterRiskLevel: 'Düşük' | 'Orta' | 'Yüksek';
+  characterPreservationRisks: string[];
+  questions: DecisionQuestionAnswer[];
+  moduleActions: PlannedModuleAction[];
+  dspOverrides: DecisionDspOverrides;
+}
+
 export interface AnalysisReport {
   // Musical character
   genre: GenreId;
@@ -144,6 +312,7 @@ export interface AnalysisReport {
   deepScanDurationMs: number;
   problemSegments: ProblemSegment[];
   issues: DetectedIssue[];
+  intelligence?: AudioIntelligenceReport;
 }
 
 export interface ModuleMetricSnapshot {
@@ -291,6 +460,9 @@ export interface PostExportComparison {
   truePeakDeltaDb: number;
   truePeakToleranceDb: number;
   truePeakWithinTolerance: boolean;
+  preExportRmsDb?: number;
+  exportedRmsDb?: number;
+  rmsDeltaDb?: number;
   preExportDynamicRangeDr: number;
   exportedDynamicRangeDr: number;
   preExportPhaseCorrelation: number;
@@ -299,6 +471,7 @@ export interface PostExportComparison {
   exportedStereoWidth: number;
   preExportClippedSamples: number;
   exportedClippedSamples: number;
+  exportedBandDeltas?: BandDeltaRow[];
   decodedFormat: 'PCM_INT_16' | 'PCM_INT_24' | 'PCM_INT_32' | 'IEEE_FLOAT_32';
   decodedSampleRate: number;
   decodedBitDepth: number;
@@ -363,6 +536,7 @@ export interface ProjectSession {
   createdAt: string;
   beforeAnalysis: AnalysisReport;
   afterAnalysis: AnalysisReport;
+  decisionPlan?: MasteringDecisionPlan | null;
   preExportAfterAnalysis?: AnalysisReport;
   postExportComparison?: PostExportComparison | null;
   finalMeasurementsSource?: 'exported-wav' | 'pre-export-buffer';
@@ -377,17 +551,59 @@ export interface ProjectSession {
   totalProcessingMs: number;
 }
 
+export interface ProjectHistoryExportEntry {
+  format: 'wav24' | 'wav16' | 'mp3' | 'flac';
+  fileName: string;
+  sha256: string;
+  byteLength: number;
+  sampleRate: number;
+  codecName: string;
+  reopenedLufs: number;
+  reopenedTruePeakDbtp: number;
+  reopenedClippedSamples: number;
+  qcVerdict: 'PASS' | 'WARN' | 'FAIL';
+  qcApproved: boolean;
+  exportedAt: string;
+}
+
 export interface ProjectHistoryRecord {
   id: string;
+  runId?: string;
   fileName: string;
+  sourceFormat?: string;
+  sourceOrigin?: 'user' | 'synthetic';
+  sha256?: string;
   sha256Short: string;
+  sourceFileSha256?: string;
+  pcmSha256?: string;
+  exportedWavSha256?: string;
   genreLabel: string;
   beforeLufs: number;
   afterLufs: number;
   beforePeak: number;
   afterPeak: number;
+  beforeDr?: number;
+  afterDr?: number;
+  beforePhase?: number;
+  afterPhase?: number;
+  beforeClips?: number;
+  afterClips?: number;
   qcStatus: QualityControlReport['overallStatus'];
+  qcApproved?: boolean;
+  qcPassedCount?: number;
+  qcTotalCount?: number;
   rollbacksCount: number;
+  decisionPlanSummary?: string;
+  resonanceSummary?: string;
+  settingsSnapshot?: {
+    exportSampleRate: 44100 | 48000;
+    strictQcRollback: boolean;
+    referenceMatchEnabled: boolean;
+    preserveCharacterWeight: number;
+    loudnessMatchedAB: boolean;
+    genreOverride: GenreId | 'auto';
+  };
+  exports?: ProjectHistoryExportEntry[];
   createdAt: string;
 }
 

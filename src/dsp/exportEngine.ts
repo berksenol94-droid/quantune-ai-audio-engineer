@@ -440,15 +440,16 @@ export function buildWindowsDesktopPackageZip(): Uint8Array {
 - Sabit/kör EQ uygulanmaz; başarısız QC durumunda dışa aktarım engellenir.
 
 ## Sistem Gereksinimleri (Optimize Edilmiş Hedef Donanım)
-- Windows 11 (64-bit)
+- Windows 11 (64-bit / x64)
 - 8 GB RAM (Chunk-based akışlı işleme + isteğe bağlı bellek serbest bırakma)
 - Intel CPU + NVIDIA RTX 3050 Laptop uyumlu
-- Python 3.11+ ve PATH üzerinde FFmpeg
+- Python 3.11 – 3.13 (64-bit, mevcut Python 3.13 kurulumunuzla tam uyumlu) ve PATH üzerinde FFmpeg
 
-## Kurulum & Çalıştırma
+## Kurulum & Çalıştırma (Mevcut Python 3.13 ile)
 \`\`\`powershell
-python -m venv .venv
-.venv\\Scripts\\activate
+py -3.13 -m venv .venv
+.venv\\Scripts\\Activate.ps1
+python -m pip install --upgrade pip
 pip install -r requirements.txt
 python app/main.py
 \`\`\`
@@ -458,11 +459,23 @@ python app/main.py
 pytest -v
 \`\`\`
 
-## Standalone Windows .EXE Derleme (PyInstaller — Windows 11 Üzerinde)
+## Standalone Windows .EXE Derleme (PyInstaller — Windows 11 x64 + Python 3.13 Üzerinde)
 \`\`\`powershell
-.\\build_windows_exe.ps1
+powershell -ExecutionPolicy Bypass -File .\\build_windows_exe.ps1
 \`\`\`
 `,
+    },
+    {
+      path: 'quantune-desktop-win11/app/__init__.py',
+      content: `"""Quantune AI Audio Engineer Desktop package."""\n`,
+    },
+    {
+      path: 'quantune-desktop-win11/app/core/__init__.py',
+      content: `"""Quantune core workspace utilities."""\n`,
+    },
+    {
+      path: 'quantune-desktop-win11/app/engines/__init__.py',
+      content: `"""Quantune DSP and analysis engines."""\n`,
     },
     {
       path: 'quantune-desktop-win11/app/engines/mastering_profiles.json',
@@ -470,14 +483,16 @@ pytest -v
     },
     {
       path: 'quantune-desktop-win11/requirements.txt',
-      content: `# Verified minimal runtime & build dependencies for Windows 11 (8 GB RAM safe)
-PySide6>=6.7.0
-numpy>=1.26.0
-scipy>=1.13.0
-soundfile>=0.12.1
-pyloudnorm>=0.1.1
-pytest>=8.2.0
-pyinstaller>=6.8.0
+      content: `# Verified Python 3.11-3.13 (64-bit win_amd64) runtime & build dependencies for Windows 11 (8 GB RAM safe)
+# Zero paid services; all packages provide prebuilt win_amd64/py3 wheels for CPython 3.13.
+PySide6>=6.8.1,<7.0
+numpy>=2.1.3,<3.0
+scipy>=1.14.1,<2.0
+soundfile>=0.13.1,<1.0
+cffi>=1.17.1,<3.0
+pyloudnorm>=0.2.0,<1.0
+pytest>=8.3.5,<10.0
+pyinstaller>=6.11.1,<7.0
 `,
     },
     {
@@ -555,6 +570,8 @@ class AnalysisReport:
     musical_key: str
     integrated_lufs: float
     true_peak_dbtp: float
+    rms_db: float
+    dynamic_range_dr: float
     crest_factor_db: float
     phase_correlation: float
     stereo_width_pct: float
@@ -605,8 +622,10 @@ def analyze_audio(audio: np.ndarray, sr: int) -> AnalysisReport:
     true_peak = measure_true_peak_dbtp(audio)
 
     rms = float(np.sqrt(np.mean(np.square(mono, dtype=np.float64))) + 1e-12)
+    rms_db = float(20.0 * np.log10(max(rms, 1e-9)))
     peak = float(np.max(np.abs(audio)) + 1e-12)
     crest = float(20.0 * np.log10(peak / rms))
+    dr = float(np.clip(crest - 2.2, 2.0, 20.0))
 
     l_pow = float(np.sum(np.square(left, dtype=np.float64)))
     r_pow = float(np.sum(np.square(right, dtype=np.float64)))
@@ -639,6 +658,8 @@ def analyze_audio(audio: np.ndarray, sr: int) -> AnalysisReport:
         musical_key="Unknown",
         integrated_lufs=round(lufs, 2),
         true_peak_dbtp=round(true_peak, 2),
+        rms_db=round(rms_db, 2),
+        dynamic_range_dr=round(dr, 2),
         crest_factor_db=round(crest, 2),
         phase_correlation=round(phase, 3),
         stereo_width_pct=round(width, 1),
@@ -650,7 +671,7 @@ def analyze_audio(audio: np.ndarray, sr: int) -> AnalysisReport:
     },
     {
       path: 'quantune-desktop-win11/app/engines/dsp_pipeline.py',
-      content: `"""Repair, Mixing, Unified Adaptive Mastering, and Independent Quality Control + Rollback.
+      content: `"""Repair, Mixing, Unified Adaptive Mastering, Decision Plan, and Independent QC + Rollback.
 
 Loads its profiles and quality bounds from mastering_profiles.json (generated directly
 from QUANTUNE's single source of truth) so web and desktop engines produce consistent results.
@@ -678,10 +699,116 @@ _LABEL_TO_ID = {
     "Unknown / Hybrid": "unknown-hybrid",
 }
 
+POST_EXPORT_TOLERANCES = {
+    "lufs_db": 0.35,
+    "true_peak_db": 0.25,
+    "rms_db": 0.35,
+    "phase_drop": 0.04,
+}
+
 
 def resolve_profile(genre: str) -> dict:
     key = _LABEL_TO_ID.get(genre, genre)
     return GENRE_PROFILES.get(key, GENRE_PROFILES["unknown-hybrid"])
+
+
+def build_mastering_decision_plan(before: AnalysisReport, profile: dict) -> dict:
+    """Answers all 8 professional mastering engineering questions from measured track metrics."""
+    needs_declip = before.clipped_samples > 10
+    needs_mono_low = before.phase_correlation < 0.75
+    needs_saturation = before.crest_factor_db > 12.5 and before.clipped_samples <= 10
+    target_lufs = float(profile["target_lufs"])
+    ceiling_dbtp = float(profile["ceiling_dbtp"])
+    fingerprint = (
+        f"{profile['id']}|L{before.integrated_lufs:.1f}|TP{before.true_peak_dbtp:.1f}|"
+        f"RMS{before.rms_db:.1f}|PH{before.phase_correlation:.2f}|CL{before.clipped_samples}"
+    )
+    questions = [
+        {
+            "id": "q1-genre-character",
+            "question": "Bu parçanın türü, alt türü ve müzikal karakteri nedir?",
+            "answer": f"Profil: {profile.get('name') or profile.get('label') or profile['id']} · RMS {before.rms_db:.1f} dBFS · DR {before.dynamic_range_dr:.1f}",
+        },
+        {
+            "id": "q2-problems",
+            "question": "Parçada gerçekten hangi teknik sorunlar var?",
+            "answer": (
+                f"Clipping: {before.clipped_samples} örnek, Faz: {before.phase_correlation:.3f}, "
+                f"Rezonans: {len(before.resonances_hz)} tepe"
+            ),
+        },
+        {
+            "id": "q3-untouched",
+            "question": "Hangi bölgelere dokunulmamalıdır?",
+            "answer": "Dengeli 250-500 Hz gövde ve doğal dinamik aralık (DR) korunur.",
+        },
+        {
+            "id": "q4-repair",
+            "question": "Onarım (Repair) gerekli mi?",
+            "answer": "Evet (De-Clip / Faz Koruma)" if (needs_declip or needs_mono_low) else "Hayır — kaynak temiz.",
+        },
+        {
+            "id": "q5-eq",
+            "question": "Dinamik EQ veya cerrahi EQ gerekiyor mu?",
+            "answer": (
+                f"Tespit edilen rezonanslar: {before.resonances_hz}"
+                if before.resonances_hz
+                else "Sabit/kör EQ bypass — spektrum dengeli."
+            ),
+        },
+        {
+            "id": "q6-dynamics",
+            "question": "Compression, multiband veya saturation gerekli mi?",
+            "answer": (
+                "Hafif kazanç-kompanzasyonlu harmonik sıcaklık (tanh(x*d)/d)"
+                if needs_saturation
+                else "Doğal transient/DR koruması için saturation bypass."
+            ),
+        },
+        {
+            "id": "q7-stereo",
+            "question": "Stereo görüntü veya faz düzenlemesi gerekli mi?",
+            "answer": (
+                f"<{profile['low_end_mono_hz']} Hz Mono Maker aktif (faz {before.phase_correlation:.3f})"
+                if needs_mono_low
+                else f"Stereo alan korunuyor (genişlik %{before.stereo_width_pct:.1f})."
+            ),
+        },
+        {
+            "id": "q8-loudness",
+            "question": "Hedef loudness, dinamik aralık ve true peak ne olmalıdır?",
+            "answer": f"Adaptif {target_lufs:.1f} LUFS · 4x True Peak <= {ceiling_dbtp:.1f} dBTP · DR koruma.",
+        },
+    ]
+    return {
+        "fingerprint": fingerprint,
+        "profile_id": profile["id"],
+        "needs_declip": needs_declip,
+        "needs_mono_low": needs_mono_low,
+        "needs_saturation": needs_saturation,
+        "questions": questions,
+    }
+
+
+def apply_gain_compensated_saturation(
+    audio: np.ndarray,
+    drive: float = 1.18,
+    mix: float = 0.22,
+    chunk_frames: int = 65536,
+) -> np.ndarray:
+    """True small-signal unity harmonic saturation (tanh(x*drive)/drive) in float32 chunks."""
+    out = np.array(audio, dtype=np.float32, copy=True)
+    d = np.float32(max(1.01, drive))
+    inv_d = np.float32(1.0 / d)
+    wet = np.float32(np.clip(mix, 0.0, 0.5))
+    dry = np.float32(1.0 - wet)
+    n = out.shape[0]
+    for start in range(0, n, chunk_frames):
+        end = min(n, start + chunk_frames)
+        seg = out[start:end]
+        sat = np.tanh(seg * d) * inv_d
+        out[start:end] = seg * dry + sat * wet
+    return out
 
 
 def apply_mono_low_safety(
@@ -765,22 +892,47 @@ def independent_qc_check(before: AnalysisReport, after: AnalysisReport) -> tuple
     return True, "APPROVED"
 
 
+def verify_post_export_wav_consistency(
+    pre_export: AnalysisReport,
+    reopened_export: AnalysisReport,
+) -> tuple[bool, str]:
+    """Compares pre-export master metrics against the re-opened 24-bit WAV read back from disk."""
+    lufs_delta = abs(reopened_export.integrated_lufs - pre_export.integrated_lufs)
+    tp_delta = abs(reopened_export.true_peak_dbtp - pre_export.true_peak_dbtp)
+    rms_delta = abs(reopened_export.rms_db - pre_export.rms_db)
+    phase_drop = pre_export.phase_correlation - reopened_export.phase_correlation
+
+    if lufs_delta > POST_EXPORT_TOLERANCES["lufs_db"]:
+        return False, f"Disk WAV LUFS sapması tolerans dışı: {lufs_delta:.2f} dB"
+    if tp_delta > POST_EXPORT_TOLERANCES["true_peak_db"]:
+        return False, f"Disk WAV True Peak sapması tolerans dışı: {tp_delta:.2f} dB"
+    if rms_delta > POST_EXPORT_TOLERANCES["rms_db"]:
+        return False, f"Disk WAV RMS sapması tolerans dışı: {rms_delta:.2f} dB"
+    if phase_drop > POST_EXPORT_TOLERANCES["phase_drop"]:
+        return False, f"Disk WAV faz düşüşü tolerans dışı: -{phase_drop:.3f}"
+    return True, "POST_EXPORT_VERIFIED"
+
+
 def run_one_click_pipeline(audio: np.ndarray, sr: int, genre: str = "unknown-hybrid") -> dict:
     src = np.asarray(audio, dtype=np.float32)
     before = analyze_audio(src, sr)
     working = np.array(src, dtype=np.float32, copy=True)
     rollbacks: list[str] = []
     profile = resolve_profile(genre)
+    decision_plan = build_mastering_decision_plan(before, profile)
     ceiling_dbtp = float(profile["ceiling_dbtp"])
     target_lufs = float(profile["target_lufs"])
 
-    # 1. Need-driven Repair stage (zero blind filtering)
-    if before.clipped_samples > 10:
+    # 1. Plan-driven Need-Only Repair stage (zero blind filtering)
+    if decision_plan["needs_declip"]:
         working *= np.float32(10.0 ** (-2.4 / 20.0))
-    if before.phase_correlation < 0.75:
+    if decision_plan["needs_mono_low"]:
         working = apply_mono_low_safety(working, sr, float(profile["low_end_mono_hz"]))
 
-    # 2. Source-Adaptive Mastering (matches primary TypeScript engine policy)
+    # 2. Plan-driven Source-Adaptive Mastering (matches primary TypeScript engine policy)
+    if decision_plan["needs_saturation"]:
+        working = apply_gain_compensated_saturation(working, drive=1.18, mix=0.2)
+
     pre_master = analyze_audio(working, sr)
     adaptive_target = target_lufs
     if -15.2 <= pre_master.integrated_lufs <= -12.8:
@@ -815,6 +967,7 @@ def run_one_click_pipeline(audio: np.ndarray, sr: int, genre: str = "unknown-hyb
         "before": before,
         "after": after,
         "profile": profile,
+        "decision_plan": decision_plan,
         "rollbacks": rollbacks,
         "qc_approved": ok,
         "qc_message": msg,
@@ -841,7 +994,12 @@ from app.core.workspace import (
     check_ffmpeg_available,
     estimate_pcm_ram_mb,
 )
-from app.engines.dsp_pipeline import run_one_click_pipeline
+from app.engines.analysis_engine import analyze_audio
+from app.engines.dsp_pipeline import (
+    independent_qc_check,
+    run_one_click_pipeline,
+    verify_post_export_wav_consistency,
+)
 
 
 def load_audio_safe(ws: ProjectWorkspace) -> tuple:
@@ -888,7 +1046,7 @@ class PipelineWorker(QThread):
             ws = ProjectWorkspace(Path.home() / "QuantuneProjects", self.source_path)
             self.progress.emit(30, "Ses 8 GB RAM güvenlik sınırı ile yükleniyor...")
             audio, sr = load_audio_safe(ws)
-            self.progress.emit(60, "Analiz, Repair, Mixing, Mastering ve Bağımsız QC çalışıyor...")
+            self.progress.emit(58, "Analiz, 8 Soruluk Karar Planı, Repair, Mastering ve Bağımsız QC çalışıyor...")
             result = run_one_click_pipeline(audio, sr)
             del audio
             gc.collect()
@@ -896,7 +1054,7 @@ class PipelineWorker(QThread):
             if not result["qc_approved"]:
                 raise RuntimeError(f"Bağımsız QC başarısız — dışa aktarım engellendi: {result['qc_message']}")
 
-            self.progress.emit(85, "Orijinal dosya tam SHA-256 bütünlüğü yeniden doğrulanıyor...")
+            self.progress.emit(78, "Orijinal dosya tam SHA-256 bütünlüğü yeniden doğrulanıyor...")
             intact, post_sha = ws.verify_source_integrity()
             if not intact:
                 raise RuntimeError(
@@ -905,12 +1063,30 @@ class PipelineWorker(QThread):
 
             out_wav = ws.export_dir / f"{self.source_path.stem}_QUANTUNE_24bit.wav"
             sf.write(str(out_wav), result["audio"], sr, subtype="PCM_24")
+
+            self.progress.emit(90, "Diske yazılan 24-bit WAV yeniden açılıp bağımsız QC ile doğrulanıyor...")
+            reopened_audio, reopened_sr = sf.read(str(out_wav), dtype="float32", always_2d=True)
+            reopened_analysis = analyze_audio(reopened_audio, reopened_sr)
+            del reopened_audio
+            gc.collect()
+
+            post_ok, post_msg = verify_post_export_wav_consistency(result["after"], reopened_analysis)
+            disk_qc_ok, disk_qc_msg = independent_qc_check(result["before"], reopened_analysis)
+            if not post_ok or not disk_qc_ok:
+                out_wav.unlink(missing_ok=True)
+                raise RuntimeError(
+                    f"Export sonrası disk WAV bağımsız QC başarısız — dosya kaldırıldı: {post_msg if not post_ok else disk_qc_msg}"
+                )
+
+            result["after"] = reopened_analysis
             ws.save_manifest({
                 "sha256_before": ws.sha256,
                 "sha256_after": post_sha,
                 "source_integrity_verified": intact,
+                "post_export_verified": True,
+                "decision_plan": result["decision_plan"],
                 "before": result["before"].to_dict(),
-                "after": result["after"].to_dict(),
+                "after": reopened_analysis.to_dict(),
                 "rollbacks": result["rollbacks"],
                 "export_wav": str(out_wav),
             })
@@ -997,6 +1173,7 @@ class QuantuneMainWindow(QMainWindow):
         b, a = res["before"], res["after"]
         self.log.append(
             f"TAMAMLANDI | LUFS: {b.integrated_lufs} -> {a.integrated_lufs} | "
+            f"RMS: {b.rms_db} -> {a.rms_db} dBFS | "
             f"True Peak: {b.true_peak_dbtp} -> {a.true_peak_dbtp} dBTP | Çıktı: {res['export_wav']}"
         )
 
@@ -1017,12 +1194,19 @@ if __name__ == "__main__":
       path: 'quantune-desktop-win11/tests/test_dsp_pipeline.py',
       content: `from pathlib import Path
 import numpy as np
+import soundfile as sf
 from app.core.workspace import ProjectWorkspace, compute_sha256
-from app.engines.analysis_engine import measure_true_peak_dbtp
-from app.engines.dsp_pipeline import QUALITY_POLICY, GENRE_PROFILES, run_one_click_pipeline
+from app.engines.analysis_engine import analyze_audio, measure_true_peak_dbtp
+from app.engines.dsp_pipeline import (
+    QUALITY_POLICY,
+    GENRE_PROFILES,
+    apply_gain_compensated_saturation,
+    run_one_click_pipeline,
+    verify_post_export_wav_consistency,
+)
 
 
-def test_pipeline_fixes_clipping_and_enforces_true_peak():
+def test_pipeline_fixes_clipping_and_enforces_true_peak(tmp_path: Path):
     sr = 44100
     t = np.linspace(0, 2.0, sr * 2, endpoint=False)
     sig = np.sin(2 * np.pi * 60 * t) * 1.4 + np.sin(2 * np.pi * 1000 * t) * 0.4
@@ -1033,6 +1217,26 @@ def test_pipeline_fixes_clipping_and_enforces_true_peak():
     assert res["before"].clipped_samples > 0
     assert res["after"].true_peak_dbtp <= ${MASTERING_QUALITY_POLICY.ceilingDbtp}
     assert res["qc_approved"] is True
+    assert len(res["decision_plan"]["questions"]) == 8
+
+    out_wav = tmp_path / "master_24bit.wav"
+    sf.write(str(out_wav), res["audio"], sr, subtype="PCM_24")
+    reopened, reopened_sr = sf.read(str(out_wav), dtype="float32", always_2d=True)
+    reopened_report = analyze_audio(reopened, reopened_sr)
+    ok, _ = verify_post_export_wav_consistency(res["after"], reopened_report)
+    assert ok is True
+
+
+def test_gain_compensated_saturation_preserves_small_signal_unity():
+    sr = 44100
+    t = np.linspace(0, 1.0, sr, endpoint=False, dtype=np.float32)
+    tone = (0.08 * np.sin(2 * np.pi * 440 * t)).astype(np.float32)
+    stereo = np.stack([tone, tone], axis=1)
+    sat = apply_gain_compensated_saturation(stereo, drive=1.25, mix=0.35)
+    rms_before = float(np.sqrt(np.mean(np.square(stereo))))
+    rms_after = float(np.sqrt(np.mean(np.square(sat))))
+    delta_db = abs(20.0 * np.log10((rms_after + 1e-12) / (rms_before + 1e-12)))
+    assert delta_db <= 0.2
 
 
 def test_chunked_true_peak_matches_full_signal():
@@ -1065,33 +1269,323 @@ def test_unified_mastering_profiles_match_policy():
     },
     {
       path: 'quantune-desktop-win11/build_windows_exe.ps1',
-      content: `# Build standalone Windows 11 .EXE via PyInstaller (Run natively on Windows 11)
+      content:
+        '\uFEFF' +
+        `# Build standalone Windows 11 x64 .EXE via PyInstaller (Python 3.11-3.13 64-bit, PowerShell 5.1 compatible)
+param(
+  [string]$PythonPath = ""
+)
 $ErrorActionPreference = "Stop"
 
-Write-Host "[1/5] Checking Python 3.11+..."
-python --version
+$DesktopDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 
-Write-Host "[2/5] Checking FFmpeg on PATH..."
+function Invoke-TempPythonScript {
+  param(
+    [Parameter(Mandatory = $true)][string]$Executable,
+    [string[]]$PrefixArgs = @(),
+    [Parameter(Mandatory = $true)][string]$Code,
+    [switch]$SuppressStderr
+  )
+  $TempScript = Join-Path ([System.IO.Path]::GetTempPath()) ("quantune_ps_" + [System.Guid]::NewGuid().ToString("N") + ".py")
+  $Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+  $PrevEap = $ErrorActionPreference
+  try {
+    [System.IO.File]::WriteAllText($TempScript, $Code, $Utf8NoBom)
+    $AllArgs = @()
+    if ($PrefixArgs -and $PrefixArgs.Count -gt 0) {
+      $AllArgs += $PrefixArgs
+    }
+    $AllArgs += $TempScript
+    if ($SuppressStderr) {
+      $ErrorActionPreference = "Continue"
+      $outLines = & $Executable @AllArgs 2>$null
+    } else {
+      $outLines = & $Executable @AllArgs
+    }
+    $codeExit = $LASTEXITCODE
+    return @{
+      ExitCode = $codeExit
+      Output   = ($outLines | Out-String).Trim()
+    }
+  } finally {
+    $ErrorActionPreference = $PrevEap
+    if (Test-Path -LiteralPath $TempScript) {
+      Remove-Item -LiteralPath $TempScript -Force -ErrorAction SilentlyContinue
+    }
+  }
+}
+
+function Resolve-PythonExe {
+  $Check313Code = @'
+import platform
+import sys
+
+assert (3, 13) <= sys.version_info < (3, 14), sys.version
+assert platform.architecture()[0] == "64bit", platform.architecture()
+print(sys.executable)
+'@
+  $CheckDefaultCode = @'
+import platform
+import sys
+
+assert (3, 11) <= sys.version_info < (3, 14), sys.version
+assert platform.architecture()[0] == "64bit", platform.architecture()
+print(sys.executable)
+'@
+  if (-not [string]::IsNullOrWhiteSpace($PythonPath)) {
+    if (-not (Test-Path -LiteralPath $PythonPath -PathType Leaf)) {
+      throw "Belirtilen PythonPath bulunamadi: $PythonPath"
+    }
+    $resolved = (Resolve-Path -LiteralPath $PythonPath).Path
+    $resCustom = Invoke-TempPythonScript -Executable $resolved -Code $CheckDefaultCode
+    if ($resCustom.ExitCode -ne 0 -or [string]::IsNullOrWhiteSpace($resCustom.Output)) {
+      throw "Belirtilen Python 64-bit Python 3.11-3.13 degil: $resolved"
+    }
+    return $resCustom.Output
+  }
+  if (Get-Command py -ErrorAction SilentlyContinue) {
+    $res313 = Invoke-TempPythonScript -Executable "py" -PrefixArgs @("-3.13") -Code $Check313Code -SuppressStderr
+    if ($res313.ExitCode -eq 0 -and -not [string]::IsNullOrWhiteSpace($res313.Output)) {
+      return $res313.Output
+    }
+  }
+  if (Get-Command python -ErrorAction SilentlyContinue) {
+    $resDef = Invoke-TempPythonScript -Executable "python" -Code $CheckDefaultCode
+    if ($resDef.ExitCode -eq 0 -and -not [string]::IsNullOrWhiteSpace($resDef.Output)) {
+      return $resDef.Output
+    }
+  }
+  throw "64-bit Python 3.11-3.13 bulunamadi."
+}
+
+Write-Host "[1/6] Checking Python 3.11-3.13 (64-bit, prefers existing Python 3.13)..."
+$BasePy = Resolve-PythonExe
+$PyInfoCode = @'
+import platform
+import sys
+
+print("Python {} ({}) -> {}".format(sys.version.split()[0], platform.architecture()[0], sys.executable))
+'@
+$pyInfoRes = Invoke-TempPythonScript -Executable $BasePy -Code $PyInfoCode
+if ($pyInfoRes.ExitCode -ne 0) {
+  throw "Python surum bilgisi okunamadi."
+}
+Write-Host $pyInfoRes.Output
+
+Write-Host "[2/6] Checking FFmpeg on PATH..."
 if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue)) {
   Write-Warning "FFmpeg not found on PATH. WAV/FLAC will work, but MP3 decoding requires FFmpeg."
 } else {
   ffmpeg -version | Select-Object -First 1
 }
 
-Write-Host "[3/5] Verifying PySide6 and DSP dependencies..."
-python -c "import PySide6, numpy, scipy, soundfile, pyloudnorm; print('All dependencies OK')"
+Push-Location $DesktopDir
+try {
+  Write-Host "[3/6] Creating/updating isolated .venv with prebuilt wheels..."
+  $VenvPy = Join-Path $DesktopDir ".venv\\Scripts\\python.exe"
+  if (-not (Test-Path -LiteralPath $VenvPy -PathType Leaf)) {
+    & $BasePy -m venv .venv
+    if ($LASTEXITCODE -ne 0) {
+      throw ".venv olusturulamadi (ExitCode=$LASTEXITCODE)."
+    }
+  }
+  & $VenvPy -m pip install --upgrade pip
+  if ($LASTEXITCODE -ne 0) {
+    throw "pip guncellemesi basarisiz (ExitCode=$LASTEXITCODE)."
+  }
+  & $VenvPy -m pip install --only-binary=:all: -r requirements.txt
+  if ($LASTEXITCODE -ne 0) {
+    throw "requirements.txt kurulumu basarisiz (ExitCode=$LASTEXITCODE)."
+  }
 
-Write-Host "[4/5] Running automated pytest verification gate..."
-pytest -v
+  Write-Host "[4/6] Verifying PySide6, DSP dependencies, profiles and versions..."
+  $TempScript = Join-Path ([System.IO.Path]::GetTempPath()) ("quantune_verify_env_" + [System.Guid]::NewGuid().ToString("N") + ".py")
+  $VerifyEnvCode = @'
+import importlib.metadata as md
+import json
+import sys
+import PySide6
+import numpy
+import scipy
+import soundfile
+import pyloudnorm
+import pytest
+import PyInstaller
 
-Write-Host "[5/5] Building standalone Windows 11 EXE with PyInstaller..."
-pyinstaller --noconfirm --clean --windowed --name "QuantuneAudioEngineer" \`
-  --add-data "app/engines/mastering_profiles.json;app/engines" \`
-  --hidden-import "scipy.signal" --hidden-import "soundfile" --hidden-import "pyloudnorm" \`
-  app/main.py
+with open("app/engines/mastering_profiles.json", "r", encoding="utf-8") as fh:
+    data = json.load(fh)
 
-Write-Host "Build completed: dist\\QuantuneAudioEngineer\\QuantuneAudioEngineer.exe"
-`,
+profiles = data.get("profiles", {})
+if not isinstance(profiles, dict) or len(profiles) == 0:
+    raise SystemExit("ERROR: mastering_profiles.json has no valid profiles")
+
+packages = [
+    "PySide6",
+    "numpy",
+    "scipy",
+    "soundfile",
+    "cffi",
+    "pyloudnorm",
+    "pytest",
+    "pyinstaller",
+]
+versions = {pkg: md.version(pkg) for pkg in packages}
+print("Python:", sys.version.split()[0])
+print("Profiles:", len(profiles))
+print("Versions:", versions)
+'@
+  try {
+    [System.IO.File]::WriteAllText($TempScript, $VerifyEnvCode, (New-Object System.Text.UTF8Encoding($false)))
+    & $VenvPy $TempScript
+    if ($LASTEXITCODE -ne 0) {
+      throw "Bagimlilik ve profil dogrulamasi basarisiz (ExitCode=$LASTEXITCODE)."
+    }
+  } finally {
+    if (Test-Path -LiteralPath $TempScript) {
+      Remove-Item -LiteralPath $TempScript -Force -ErrorAction SilentlyContinue
+    }
+  }
+
+  Write-Host "[5/6] Running automated pytest verification gate..."
+  & $VenvPy -m pytest -v
+  if ($LASTEXITCODE -ne 0) {
+    throw "pytest dogrulama kapisi basarisiz (ExitCode=$LASTEXITCODE)."
+  }
+
+  Write-Host "[6/6] Building standalone Windows 11 x64 EXE with PyInstaller..."
+  & $VenvPy -m PyInstaller --noconfirm --clean --windowed --name "QuantuneAudioEngineer" --paths "." --add-data "app/engines/mastering_profiles.json;app/engines" --hidden-import "scipy.signal" --hidden-import "soundfile" --hidden-import "pyloudnorm" "app/main.py"
+  if ($LASTEXITCODE -ne 0) {
+    throw "PyInstaller derlemesi basarisiz (ExitCode=$LASTEXITCODE)."
+  }
+
+  $ExePath = Join-Path $DesktopDir "dist\\QuantuneAudioEngineer\\QuantuneAudioEngineer.exe"
+  if (-not (Test-Path -LiteralPath $ExePath -PathType Leaf)) {
+    throw "EXE olusturulamadi: $ExePath"
+  }
+  $ExeInfo = Get-Item -LiteralPath $ExePath
+  if ($ExeInfo.Length -le 0) {
+    throw "EXE dosyasi bos (0 bayt): $ExePath"
+  }
+  $ExeHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $ExePath).Hash.ToLower()
+  Write-Host ("Build completed: {0}" -f $ExePath)
+  Write-Host ("EXE Size       : {0:N2} MB ({1} bytes)" -f ($ExeInfo.Length / 1MB), $ExeInfo.Length)
+  Write-Host ("EXE SHA-256    : {0}" -f $ExeHash)
+} finally {
+  Pop-Location
+}
+`.replace(/\r?\n/g, '\r\n'),
+    },
+    {
+      path: 'quantune-desktop-win11/verify_windows11_release.ps1',
+      content:
+        '\uFEFF' +
+        `# QUANTUNE AI Audio Engineer - Real Windows 11 x64 (Python 3.13) & 8 GB RAM Verification Script
+# Run natively on a Windows 11 x64 workstation (8 GB+ RAM) after extracting this ZIP.
+param(
+  [string]$PythonPath = ""
+)
+$ErrorActionPreference = "Stop"
+
+$DesktopDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+
+Write-Host "=== QUANTUNE Windows 11 x64 (Python 3.13) & 8 GB RAM Gercek Dogrulama Protokolu ==="
+$os = Get-CimInstance Win32_OperatingSystem
+$ramGb = [math]::Round($os.TotalVisibleMemorySize / 1MB, 2)
+Write-Host ("OS: {0} ({1}) | Toplam RAM: {2} GB" -f $os.Caption, $os.Version, $ramGb)
+
+Write-Host "[1/6] Python 3.11-3.13 (64-bit) ve FFmpeg kontrolu..."
+if (Get-Command py -ErrorAction SilentlyContinue) {
+  $prevEap = $ErrorActionPreference
+  try {
+    $ErrorActionPreference = "Continue"
+    & py -3.13 --version 2>$null
+  } finally {
+    $ErrorActionPreference = $prevEap
+  }
+}
+if (Get-Command python -ErrorAction SilentlyContinue) {
+  python --version
+}
+ffmpeg -version | Select-Object -First 1
+ffprobe -version | Select-Object -First 1
+
+Write-Host "[2/6] Standalone Windows 11 x64 EXE derleme + venv + pytest (.\\build_windows_exe.ps1)..."
+$buildArgs = @{}
+if (-not [string]::IsNullOrWhiteSpace($PythonPath)) {
+  $buildArgs["PythonPath"] = $PythonPath
+}
+& (Join-Path $DesktopDir "build_windows_exe.ps1") @buildArgs
+
+$VenvPy = Join-Path $DesktopDir ".venv\\Scripts\\python.exe"
+Write-Host "[3/6] Python bagimliliklari ve ortak profil kontrolu..."
+Push-Location $DesktopDir
+try {
+  $TempScript = Join-Path ([System.IO.Path]::GetTempPath()) ("quantune_verify_profiles_" + [System.Guid]::NewGuid().ToString("N") + ".py")
+  $ProfileCheckCode = @'
+import importlib.metadata as md
+import json
+import PySide6
+import numpy
+import scipy
+import soundfile
+import pyloudnorm
+
+with open("app/engines/mastering_profiles.json", "r", encoding="utf-8") as fh:
+    data = json.load(fh)
+
+profiles = data.get("profiles", {})
+if not isinstance(profiles, dict) or len(profiles) == 0:
+    raise SystemExit("ERROR: mastering_profiles.json has no valid profiles")
+
+print(
+    "Profiles OK:",
+    len(profiles),
+    "pyloudnorm:",
+    md.version("pyloudnorm"),
+    "numpy:",
+    md.version("numpy"),
+    "scipy:",
+    md.version("scipy"),
+    "PySide6:",
+    md.version("PySide6"),
+)
+'@
+  try {
+    [System.IO.File]::WriteAllText($TempScript, $ProfileCheckCode, (New-Object System.Text.UTF8Encoding($false)))
+    & $VenvPy $TempScript
+    if ($LASTEXITCODE -ne 0) {
+      throw "Profil ve bagimlilik kontrolu basarisiz (ExitCode=$LASTEXITCODE)."
+    }
+  } finally {
+    if (Test-Path -LiteralPath $TempScript) {
+      Remove-Item -LiteralPath $TempScript -Force -ErrorAction SilentlyContinue
+    }
+  }
+} finally {
+  Pop-Location
+}
+
+Write-Host "[4/6] Derlenen EXE kontrolu, boyutu ve SHA-256..."
+$exePath = Join-Path $DesktopDir "dist\\QuantuneAudioEngineer\\QuantuneAudioEngineer.exe"
+if (-not (Test-Path -LiteralPath $exePath -PathType Leaf)) {
+  throw "EXE olusturulamadi: $exePath"
+}
+$exeInfo = Get-Item -LiteralPath $exePath
+if ($exeInfo.Length -le 0) {
+  throw "EXE dosyasi bos (0 bayt): $exePath"
+}
+$exeHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $exePath).Hash.ToLower()
+Write-Host ("EXE Boyutu : {0:N2} MB ({1} bayt)" -f ($exeInfo.Length / 1MB), $exeInfo.Length)
+Write-Host ("EXE SHA-256: {0}" -f $exeHash)
+
+Write-Host "[5/6] 8 GB RAM calisma bellegi ust sinir kontrolu (hedef < 2.5 GB)..."
+Write-Host "Manuel adim: $exePath uygulamasini baslatin, gercek bir ses dosyasi (orn. FIRST LIGHT.mp3 ve 8+ dk parca) yukleyin,"
+Write-Host "Analyze & Improve -> QC -> WAV 24-bit / FLAC / MP3 320k export akisini calistirin ve Gorev Yoneticisi tepe RAM degerini kaydedin."
+
+Write-Host "[6/6] Orijinal dosya SHA-256 degismezlik kontrolu:"
+Write-Host "Get-FileHash -Algorithm SHA256 <orijinal_ses_dosyasi> (islem oncesi ve sonrasi birebir esit olmali)"
+Write-Host "=== Windows 11 dogrulama adimlari tamamlandiginda raporu kaydedin ==="
+`.replace(/\r?\n/g, '\r\n'),
     },
   ];
 

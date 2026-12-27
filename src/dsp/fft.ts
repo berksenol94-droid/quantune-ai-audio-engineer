@@ -141,6 +141,61 @@ export function computeAveragedSpectrum(
   return accum;
 }
 
+/**
+ * Stereo-direct averaged power spectrum (reads 0.5*(L+R) across sampled FFT frames without
+ * allocating a full-length mono Float32Array). Mathematically identical to computeAveragedSpectrum(mono).
+ */
+export function computeAveragedSpectrumFromStereo(
+  left: Float32Array,
+  right: Float32Array,
+  fftSize = 4096,
+  maxFrames = 48
+): Float64Array {
+  const n = Math.min(left.length, right.length);
+  const half = fftSize >> 1;
+  const accum = new Float64Array(half);
+  if (n < fftSize) {
+    const real = new Float64Array(fftSize);
+    const imag = new Float64Array(fftSize);
+    const win = createHannWindow(fftSize);
+    for (let i = 0; i < n; i++) real[i] = 0.5 * (left[i] + right[i]) * win[i];
+    fft(real, imag);
+    const scale = 2 / fftSize;
+    for (let k = 0; k < half; k++) {
+      const mag = Math.hypot(real[k], imag[k]) * scale;
+      accum[k] = mag * mag;
+    }
+    return accum;
+  }
+
+  const win = createHannWindow(fftSize);
+  const available = n - fftSize;
+  const frameCount = Math.min(maxFrames, Math.max(1, Math.floor(available / (fftSize >> 1)) + 1));
+  const step = frameCount > 1 ? Math.floor(available / (frameCount - 1)) : 0;
+
+  const real = new Float64Array(fftSize);
+  const imag = new Float64Array(fftSize);
+  const scale = 2 / fftSize;
+
+  for (let f = 0; f < frameCount; f++) {
+    const start = f * step;
+    for (let i = 0; i < fftSize; i++) {
+      real[i] = 0.5 * (left[start + i] + right[start + i]) * win[i];
+      imag[i] = 0;
+    }
+    fft(real, imag);
+    for (let k = 0; k < half; k++) {
+      const mag = Math.hypot(real[k], imag[k]) * scale;
+      accum[k] += mag * mag;
+    }
+  }
+
+  for (let k = 0; k < half; k++) {
+    accum[k] /= frameCount;
+  }
+  return accum;
+}
+
 export type BiquadType =
   | 'lowpass'
   | 'highpass'
@@ -313,32 +368,110 @@ export function applyKWeighting(channel: Float32Array, sampleRate: number): Floa
 
 /**
  * Computes Integrated LUFS and Loudness Range (LRA) per ITU-R BS.1770-4 gated blocks.
+ * Streams K-weighting biquad filters in O(1) memory (zero full-track Float32Array clones)
+ * while producing identical gated block energies to full-buffer filtering.
  */
 export function measureLufsAndLra(buf: StereoBuffer): { integratedLufs: number; lraLu: number } {
-  const kl = applyKWeighting(buf.left, buf.sampleRate);
-  const kr = applyKWeighting(buf.right, buf.sampleRate);
+  const n = Math.min(buf.left.length, buf.right.length);
+  const sampleRate = buf.sampleRate;
+  const shelf = designBiquad('highshelf', sampleRate, 1681.97, 0.7071, 3.999);
+  const rlb = designBiquad('highpass', sampleRate, 38.135, 0.5, 0);
 
-  const blockSamples = Math.max(1, Math.round(buf.sampleRate * 0.4));
-  const hopSamples = Math.max(1, Math.round(buf.sampleRate * 0.1));
+  const blockSamples = Math.max(1, Math.round(sampleRate * 0.4));
+  const hopSamples = Math.max(1, Math.round(sampleRate * 0.1));
   const blockEnergies: number[] = [];
 
-  for (let start = 0; start + blockSamples <= kl.length; start += hopSamples) {
-    let sumL = 0;
-    let sumR = 0;
-    for (let i = start; i < start + blockSamples; i++) {
-      sumL += kl[i] * kl[i];
-      sumR += kr[i] * kr[i];
-    }
-    const z = sumL / blockSamples + sumR / blockSamples;
-    blockEnergies.push(z);
-  }
+  const { b0: sb0, b1: sb1, b2: sb2, a1: sa1, a2: sa2 } = shelf;
+  const { b0: rb0, b1: rb1, b2: rb2, a1: ra1, a2: ra2 } = rlb;
 
-  if (blockEnergies.length === 0) {
+  let sx1L = 0, sx2L = 0, sy1L = 0, sy2L = 0;
+  let rx1L = 0, rx2L = 0, ry1L = 0, ry2L = 0;
+  let sx1R = 0, sx2R = 0, sy1R = 0, sy2R = 0;
+  let rx1R = 0, rx2R = 0, ry1R = 0, ry2R = 0;
+
+  if (n < blockSamples) {
     let sum = 0;
-    for (let i = 0; i < kl.length; i++) sum += kl[i] * kl[i] + kr[i] * kr[i];
-    const z = sum / Math.max(1, kl.length);
+    for (let i = 0; i < n; i++) {
+      const xL = buf.left[i];
+      const sL = Math.fround(sb0 * xL + sb1 * sx1L + sb2 * sx2L - sa1 * sy1L - sa2 * sy2L);
+      sx2L = sx1L; sx1L = xL; sy2L = sy1L; sy1L = sL;
+      const kL = Math.fround(rb0 * sL + rb1 * rx1L + rb2 * rx2L - ra1 * ry1L - ra2 * ry2L);
+      rx2L = rx1L; rx1L = sL; ry2L = ry1L; ry1L = kL;
+
+      const xR = buf.right[i];
+      const sR = Math.fround(sb0 * xR + sb1 * sx1R + sb2 * sx2R - sa1 * sy1R - sa2 * sy2R);
+      sx2R = sx1R; sx1R = xR; sy2R = sy1R; sy1R = sR;
+      const kR = Math.fround(rb0 * sR + rb1 * rx1R + rb2 * rx2R - ra1 * ry1R - ra2 * ry2R);
+      rx2R = rx1R; rx1R = sR; ry2R = ry1R; ry1R = kR;
+
+      sum += kL * kL + kR * kR;
+    }
+    const z = sum / Math.max(1, n);
     const lufs = z > 1e-12 ? -0.691 + 10 * Math.log10(z) : -70;
     return { integratedLufs: Number(lufs.toFixed(2)), lraLu: 0 };
+  }
+
+  if (blockSamples === 4 * hopSamples) {
+    const subRing = [0, 0, 0, 0];
+    let ringPos = 0;
+    let hopsFilled = 0;
+    let subSum = 0;
+    let subCount = 0;
+
+    for (let i = 0; i < n; i++) {
+      const xL = buf.left[i];
+      const sL = Math.fround(sb0 * xL + sb1 * sx1L + sb2 * sx2L - sa1 * sy1L - sa2 * sy2L);
+      sx2L = sx1L; sx1L = xL; sy2L = sy1L; sy1L = sL;
+      const kL = Math.fround(rb0 * sL + rb1 * rx1L + rb2 * rx2L - ra1 * ry1L - ra2 * ry2L);
+      rx2L = rx1L; rx1L = sL; ry2L = ry1L; ry1L = kL;
+
+      const xR = buf.right[i];
+      const sR = Math.fround(sb0 * xR + sb1 * sx1R + sb2 * sx2R - sa1 * sy1R - sa2 * sy2R);
+      sx2R = sx1R; sx1R = xR; sy2R = sy1R; sy1R = sR;
+      const kR = Math.fround(rb0 * sR + rb1 * rx1R + rb2 * rx2R - ra1 * ry1R - ra2 * ry2R);
+      rx2R = rx1R; rx1R = sR; ry2R = ry1R; ry1R = kR;
+
+      subSum += kL * kL + kR * kR;
+      subCount++;
+      if (subCount === hopSamples) {
+        subRing[ringPos] = subSum;
+        ringPos = (ringPos + 1) & 3;
+        hopsFilled++;
+        subSum = 0;
+        subCount = 0;
+        if (hopsFilled >= 4) {
+          blockEnergies.push((subRing[0] + subRing[1] + subRing[2] + subRing[3]) / blockSamples);
+        }
+      }
+    }
+  } else {
+    // General fallback for non-multiple block/hop sample rates (ring size = blockSamples, ~150 KB)
+    const ring = new Float64Array(blockSamples);
+    let writeIdx = 0;
+    let nextEmit = blockSamples - 1;
+    for (let i = 0; i < n; i++) {
+      const xL = buf.left[i];
+      const sL = Math.fround(sb0 * xL + sb1 * sx1L + sb2 * sx2L - sa1 * sy1L - sa2 * sy2L);
+      sx2L = sx1L; sx1L = xL; sy2L = sy1L; sy1L = sL;
+      const kL = Math.fround(rb0 * sL + rb1 * rx1L + rb2 * rx2L - ra1 * ry1L - ra2 * ry2L);
+      rx2L = rx1L; rx1L = sL; ry2L = ry1L; ry1L = kL;
+
+      const xR = buf.right[i];
+      const sR = Math.fround(sb0 * xR + sb1 * sx1R + sb2 * sx2R - sa1 * sy1R - sa2 * sy2R);
+      sx2R = sx1R; sx1R = xR; sy2R = sy1R; sy1R = sR;
+      const kR = Math.fround(rb0 * sR + rb1 * rx1R + rb2 * rx2R - ra1 * ry1R - ra2 * ry2R);
+      rx2R = rx1R; rx1R = sR; ry2R = ry1R; ry1R = kR;
+
+      ring[writeIdx] = kL * kL + kR * kR;
+      writeIdx++;
+      if (writeIdx === blockSamples) writeIdx = 0;
+      if (i === nextEmit) {
+        let sum = 0;
+        for (let k = 0; k < blockSamples; k++) sum += ring[k];
+        blockEnergies.push(sum / blockSamples);
+        nextEmit += hopSamples;
+      }
+    }
   }
 
   // Absolute gate (-70 LUFS)

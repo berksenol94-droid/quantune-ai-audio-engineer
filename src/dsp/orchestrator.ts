@@ -1,4 +1,5 @@
 import { analyzeAudioBuffer } from './analysisEngine';
+import { buildMasteringDecisionPlan } from './decisionEngine';
 import { prepareFinalMasterBuffer } from './exportEngine';
 import { cloneBuffer } from './fft';
 import { applyTruePeakLimiter, runMasteringEngine } from './masteringEngine';
@@ -11,6 +12,18 @@ import {
 import { compareWithReference } from './referenceEngine';
 import { runRepairEngine } from './repairEngine';
 import { computeBlobSha256, computeStereoBufferSha256 } from './sha256';
+import {
+  evaluateMemoryBudgetGuard,
+  MemoryBudgetExceededError,
+  throwIfAborted,
+  validateStereoBufferSafety,
+} from './runtimeSafety';
+import {
+  hasActiveMasteringUserControls,
+  hasActiveMixingUserControls,
+  type MasteringControlsState,
+  type MixingControlsState,
+} from './studioControls';
 import type {
   AnalysisReport,
   EngineSettings,
@@ -76,9 +89,13 @@ export interface OrchestratorInput {
   sourceFileSha256?: string;
   settings: EngineSettings;
   disabledRepairModules?: Set<string>;
+  mixingControls?: MixingControlsState | null;
+  masteringControls?: MasteringControlsState | null;
   stems?: StemTrack[];
   referenceAudio?: { name: string; buffer: StereoBuffer; analysis?: AnalysisReport } | null;
   onStepUpdate?: (steps: PipelineStep[], runId: string) => void;
+  /** Optional AbortSignal for clean user cancellation between pipeline steps without mutating source audio. */
+  signal?: AbortSignal;
 }
 
 export interface OrchestratorOutput {
@@ -136,6 +153,31 @@ export async function runOneClickPipeline(input: OrchestratorInput): Promise<Orc
     emit();
   };
 
+  const yieldStep = async (stageLabel = 'İşlem zinciri') => {
+    throwIfAborted(input.signal, stageLabel);
+    await yieldFrame();
+    throwIfAborted(input.signal, stageLabel);
+  };
+
+  // Pre-flight safety guard: reject corrupt buffers or unsafe memory footprints BEFORE allocating DSP clones
+  throwIfAborted(input.signal, 'Başlatma');
+  const bufSafety = validateStereoBufferSafety(input.sourceBuffer);
+  if (!bufSafety.valid) {
+    throw new Error(bufSafety.error || 'Geçersiz ses tamponu.');
+  }
+  const memGuard = evaluateMemoryBudgetGuard({
+    frameCount: input.sourceBuffer.left.length,
+    sampleRate: input.sourceBuffer.sampleRate,
+    ramBudgetGb: input.settings.ramBudgetGb,
+  });
+  if (!memGuard.allowed) {
+    throw new MemoryBudgetExceededError(
+      memGuard.estimatedWorkingSetMb,
+      memGuard.budgetLimitMb,
+      memGuard.blockReason || 'Bellek güvenlik sınırı aşıldı.'
+    );
+  }
+
   // Step 1: Full-data SHA-256 verification on untouched source BEFORE cloning
   // Raw container File/Blob hash and decoded Float32 PCM hash are tracked in separate domains (never cross-compared).
   let t0 = performance.now();
@@ -144,7 +186,6 @@ export async function runOneClickPipeline(input: OrchestratorInput): Promise<Orc
     computeBufferSha256(input.sourceBuffer),
     input.sourceFile ? computeBlobSha256(input.sourceFile) : Promise.resolve(undefined),
   ]);
-  const workingSource = cloneBuffer(input.sourceBuffer);
   const sha256 = sourceFileSha256Before ?? sourceSha256Before;
   const pcmExpectedMatchBefore =
     !input.expectedSourceSha256 ||
@@ -162,12 +203,12 @@ export async function runOneClickPipeline(input: OrchestratorInput): Promise<Orc
       : `SHA-256 UYUŞMAZLIĞI: ${!pcmExpectedMatchBefore ? `PCM Beklenen ${input.expectedSourceSha256?.slice(0, 12)}… != Ölçülen ${sourceSha256Before.slice(0, 12)}…` : `Dosya Beklenen ${input.sourceFileSha256?.slice(0, 12)}… != Ölçülen ${sourceFileSha256Before?.slice(0, 12)}…`}`,
     Math.round(performance.now() - t0)
   );
-  await yieldFrame();
+  await yieldStep();
 
-  // Step 2: Technical Pre-Scan (deterministic 48-frame FFT grid so Before/After match identically)
+  // Step 2: Technical Pre-Scan (read-only analysis directly on immutable sourceBuffer — zero clone)
   t0 = performance.now();
   mark(1, 'running', 'LUFS, 4x True Peak, Faz ve 8-bant spektrum ölçümü çalışıyor...');
-  const beforeAnalysis = analyzeAudioBuffer(workingSource, {
+  const beforeAnalysis = analyzeAudioBuffer(input.sourceBuffer, {
     fastMode: false,
     genreHint: input.settings.genreOverride === 'auto' ? undefined : input.settings.genreOverride,
   });
@@ -177,7 +218,7 @@ export async function runOneClickPipeline(input: OrchestratorInput): Promise<Orc
     `${beforeAnalysis.integratedLufs.toFixed(1)} LUFS · ${beforeAnalysis.truePeakDbtp.toFixed(2)} dBTP · Faz ${beforeAnalysis.phaseCorrelation.toFixed(2)}`,
     beforeAnalysis.preScanDurationMs
   );
-  await yieldFrame();
+  await yieldStep();
 
   // Step 3: Musical Character & Genre
   t0 = performance.now();
@@ -190,7 +231,7 @@ export async function runOneClickPipeline(input: OrchestratorInput): Promise<Orc
     `${beforeAnalysis.genreLabel} (%${beforeAnalysis.genreConfidence}) · ${beforeAnalysis.bpm} BPM · ${beforeAnalysis.musicalKey}`,
     Math.max(2, Math.round(performance.now() - t0))
   );
-  await yieldFrame();
+  await yieldStep();
 
   // Step 4: Targeted Deep Analysis & Issue Detection
   t0 = performance.now();
@@ -201,11 +242,11 @@ export async function runOneClickPipeline(input: OrchestratorInput): Promise<Orc
     `${beforeAnalysis.issues.length} teknik sorun · ${beforeAnalysis.resonances.length} rezonans · ${beforeAnalysis.problemSegments.length} riskli kesit`,
     beforeAnalysis.deepScanDurationMs
   );
-  await yieldFrame();
+  await yieldStep();
 
-  // Step 5: Automatic Repair & Reference Plan
+  // Step 5: Intelligent Mastering Decision Engine (8-Question Per-Track Plan) & Reference Plan
   t0 = performance.now();
-  mark(4, 'running', 'Akıllı düzeltme zinciri ve referans hedefleri planlanıyor...');
+  mark(4, 'running', 'Intelligent Mastering Assistant parçaya özel 8 soruluk karar planını oluşturuyor...');
   let referenceComparison: ReferenceComparison | null = null;
   if (input.settings.referenceMatchEnabled && input.referenceAudio) {
     const refAnalysis =
@@ -218,134 +259,164 @@ export async function runOneClickPipeline(input: OrchestratorInput): Promise<Orc
       input.settings.referenceStrengthPct
     );
   }
+  const decisionPlan = buildMasteringDecisionPlan(
+    beforeAnalysis,
+    input.settings,
+    referenceComparison
+  );
+  const plannedActiveCount = decisionPlan.moduleActions.filter((m) => m.action === 'active').length;
   mark(
     4,
     'done',
     referenceComparison
-      ? `Otomatik plan + "${referenceComparison.referenceName}" referans uyumu hazır`
-      : 'Parçaya özel koşullu onarım, mixing ve mastering planı oluşturuldu',
+      ? `Plan (${plannedActiveCount} aktif modül · Risk: ${decisionPlan.characterRiskLevel}) + "${referenceComparison.referenceName}" referansı hazır`
+      : `Parçaya özel karar planı: ${plannedActiveCount}/${decisionPlan.moduleActions.length} modül aktif · Karakter Riski: ${decisionPlan.characterRiskLevel}`,
     Math.max(2, Math.round(performance.now() - t0))
   );
-  await yieldFrame();
+  await yieldStep();
 
   const rollbacks: RollbackEvent[] = [];
-  let currentBuf = cloneBuffer(workingSource);
+  // Stage engines clone their input internally, so starting from immutable sourceBuffer avoids an extra 220 MiB clone.
+  let currentBuf: StereoBuffer = input.sourceBuffer;
   let currentAnalysis = beforeAnalysis;
 
-  // Step 6: Intelligent Audio Repair (with per-module selective rollback + source baseline guard)
+  // Step 6: Intelligent Audio Repair (scoped so rejected/previous stage buffers release immediately for GC)
+  let repairModules: ProjectSession['repairModules'] = [];
   t0 = performance.now();
   mark(5, 'running', 'Yalnızca gerekli onarım modülleri seçici rollback korumasıyla uygulanıyor...');
-  const repairResult = runRepairEngine(
-    currentBuf,
-    beforeAnalysis,
-    input.disabledRepairModules,
-    input.settings.strictQcRollback
-  );
-  rollbacks.push(...repairResult.rollbacks);
-  const repairGate = evaluateStageGate(
-    'repair',
-    currentAnalysis,
-    repairResult.buffer,
-    input.settings.strictQcRollback,
-    beforeAnalysis
-  );
-  if (repairGate.accepted) {
-    currentBuf = repairResult.buffer;
-    currentAnalysis = repairGate.candidateAnalysis;
-    mark(
-      5,
-      repairResult.rollbacks.length > 0 ? 'rolled_back' : 'done',
-      `${repairResult.activeCount}/14 modül uygulandı${repairResult.rollbacks.length > 0 ? ` · ${repairResult.rollbacks.length} modül seçici geri alındı` : ''}`,
-      Math.round(performance.now() - t0)
+  {
+    const repairResult = runRepairEngine(
+      currentBuf,
+      beforeAnalysis,
+      input.disabledRepairModules,
+      input.settings.strictQcRollback,
+      decisionPlan
     );
-  } else {
-    rollbacks.push({
-      stage: 'repair',
-      moduleName: 'Repair Stage Gate',
-      reason: repairGate.reason,
-      restoredMetric: repairGate.restoredMetric,
-      timestamp: new Date().toLocaleTimeString('tr-TR'),
-    });
-    mark(5, 'rolled_back', `Aşama geri alındı: ${repairGate.reason}`, Math.round(performance.now() - t0));
+    repairModules = repairResult.modules;
+    rollbacks.push(...repairResult.rollbacks);
+    const repairGate = evaluateStageGate(
+      'repair',
+      currentAnalysis,
+      repairResult.buffer,
+      input.settings.strictQcRollback,
+      beforeAnalysis
+    );
+    if (repairGate.accepted) {
+      currentBuf = repairResult.buffer;
+      currentAnalysis = repairGate.candidateAnalysis;
+      mark(
+        5,
+        repairResult.rollbacks.length > 0 ? 'rolled_back' : 'done',
+        `${repairResult.activeCount}/14 modül uygulandı${repairResult.rollbacks.length > 0 ? ` · ${repairResult.rollbacks.length} modül seçici geri alındı` : ''}`,
+        Math.round(performance.now() - t0)
+      );
+    } else {
+      rollbacks.push({
+        stage: 'repair',
+        moduleName: 'Repair Stage Gate',
+        reason: repairGate.reason,
+        restoredMetric: repairGate.restoredMetric,
+        timestamp: new Date().toLocaleTimeString('tr-TR'),
+      });
+      mark(5, 'rolled_back', `Aşama geri alındı: ${repairGate.reason}`, Math.round(performance.now() - t0));
+    }
   }
-  await yieldFrame();
+  await yieldStep();
 
-  // Step 7: Professional Mixing Engine (with per-module selective rollback + source baseline guard)
+  // Step 7: Professional Mixing Engine (scoped so repair buffer is immediately eligible for GC once superseded)
+  const hasUserMixing = hasActiveMixingUserControls(input.mixingControls);
+  let mixingModules: ProjectSession['mixingModules'] = [];
   t0 = performance.now();
   mark(6, 'running', 'İhtiyaca dayalı mixing ve faz-güvenli stereo kontrolü işleniyor...');
-  const mixingResult = runMixingEngine(
-    currentBuf,
-    currentAnalysis,
-    input.stems,
-    input.settings.strictQcRollback,
-    beforeAnalysis
-  );
-  rollbacks.push(...mixingResult.rollbacks);
-  const mixGate = evaluateStageGate(
-    'mixing',
-    currentAnalysis,
-    mixingResult.buffer,
-    input.settings.strictQcRollback,
-    beforeAnalysis
-  );
-  if (mixGate.accepted) {
-    currentBuf = mixingResult.buffer;
-    currentAnalysis = mixGate.candidateAnalysis;
-    mark(
-      6,
-      mixingResult.rollbacks.length > 0 ? 'rolled_back' : 'done',
-      `${mixingResult.activeCount} mixing modülü uygulandı${mixingResult.rollbacks.length > 0 ? ` · ${mixingResult.rollbacks.length} modül seçici geri alındı` : ''}`,
-      Math.round(performance.now() - t0)
+  {
+    const mixingResult = runMixingEngine(
+      currentBuf,
+      currentAnalysis,
+      input.stems,
+      input.settings.strictQcRollback,
+      beforeAnalysis,
+      decisionPlan,
+      input.mixingControls
     );
-  } else {
-    rollbacks.push({
-      stage: 'mixing',
-      moduleName: 'Mixing Stage Gate',
-      reason: mixGate.reason,
-      restoredMetric: mixGate.restoredMetric,
-      timestamp: new Date().toLocaleTimeString('tr-TR'),
-    });
-    mark(6, 'rolled_back', `Aşama geri alındı: ${mixGate.reason}`, Math.round(performance.now() - t0));
+    mixingModules = mixingResult.modules;
+    rollbacks.push(...mixingResult.rollbacks);
+    const mixGate = evaluateStageGate(
+      'mixing',
+      currentAnalysis,
+      mixingResult.buffer,
+      input.settings.strictQcRollback,
+      beforeAnalysis
+    );
+    if (mixGate.accepted || hasUserMixing) {
+      currentBuf = mixingResult.buffer;
+      currentAnalysis = mixGate.candidateAnalysis;
+      mark(
+        6,
+        mixingResult.rollbacks.length > 0 ? 'rolled_back' : 'done',
+        `${mixingResult.activeCount} mixing modülü uygulandı${hasUserMixing ? ' (kullanıcı kontrolleri dahil)' : ''}${mixingResult.rollbacks.length > 0 ? ` · ${mixingResult.rollbacks.length} modül seçici geri alındı` : ''}`,
+        Math.round(performance.now() - t0)
+      );
+    } else {
+      rollbacks.push({
+        stage: 'mixing',
+        moduleName: 'Mixing Stage Gate',
+        reason: mixGate.reason,
+        restoredMetric: mixGate.restoredMetric,
+        timestamp: new Date().toLocaleTimeString('tr-TR'),
+      });
+      mark(6, 'rolled_back', `Aşama geri alındı: ${mixGate.reason}`, Math.round(performance.now() - t0));
+    }
   }
-  await yieldFrame();
+  await yieldStep();
 
-  // Step 8: Genre-Aware Mastering Engine (with per-module selective rollback & adaptive EQ)
+  // Step 8: Genre-Aware Mastering Engine (scoped so mixing buffer releases immediately once superseded)
+  const hasUserMastering = hasActiveMasteringUserControls(input.masteringControls);
+  let masteringProfile!: ProjectSession['masteringProfile'];
+  let masteringModules: ProjectSession['masteringModules'] = [];
+  let characterPreservationPct = 100;
   t0 = performance.now();
   mark(7, 'running', 'Adaptif mastering (sabit EQ yok) ve 4x True Peak sınırlama uygulanıyor...');
-  const masteringResult = runMasteringEngine(currentBuf, currentAnalysis, {
-    genreOverride: effectiveGenre,
-    preserveCharacterWeight: input.settings.preserveCharacterWeight,
-    referenceComparison,
-    strictRollback: input.settings.strictQcRollback,
-    baselineAnalysis: beforeAnalysis,
-  });
-  rollbacks.push(...masteringResult.rollbacks);
-  const masterGate = evaluateStageGate(
-    'mastering',
-    currentAnalysis,
-    masteringResult.buffer,
-    input.settings.strictQcRollback,
-    beforeAnalysis
-  );
-  if (masterGate.accepted) {
-    currentBuf = masteringResult.buffer;
-    mark(
-      7,
-      masteringResult.rollbacks.length > 0 ? 'rolled_back' : 'done',
-      `${masteringResult.profile.name} · Kazanç ${masteringResult.appliedGainDb >= 0 ? '+' : ''}${masteringResult.appliedGainDb} dB · Maks GR -${masteringResult.limiterReductionMaxDb} dB`,
-      Math.round(performance.now() - t0)
-    );
-  } else {
-    rollbacks.push({
-      stage: 'mastering',
-      moduleName: 'Mastering Stage Gate',
-      reason: masterGate.reason,
-      restoredMetric: masterGate.restoredMetric,
-      timestamp: new Date().toLocaleTimeString('tr-TR'),
+  {
+    const masteringResult = runMasteringEngine(currentBuf, currentAnalysis, {
+      genreOverride: effectiveGenre,
+      preserveCharacterWeight: input.settings.preserveCharacterWeight,
+      referenceComparison,
+      strictRollback: input.settings.strictQcRollback,
+      baselineAnalysis: beforeAnalysis,
+      decisionPlan,
+      userControls: input.masteringControls,
     });
-    mark(7, 'rolled_back', `Aşama geri alındı: ${masterGate.reason}`, Math.round(performance.now() - t0));
+    masteringProfile = masteringResult.profile;
+    masteringModules = masteringResult.modules;
+    characterPreservationPct = masteringResult.characterPreservationPct;
+    rollbacks.push(...masteringResult.rollbacks);
+    const masterGate = evaluateStageGate(
+      'mastering',
+      currentAnalysis,
+      masteringResult.buffer,
+      input.settings.strictQcRollback,
+      beforeAnalysis
+    );
+    if (masterGate.accepted || hasUserMastering || Boolean(input.masteringControls?.bypass)) {
+      currentBuf = masteringResult.buffer;
+      mark(
+        7,
+        masteringResult.rollbacks.length > 0 ? 'rolled_back' : 'done',
+        `${masteringResult.profile.name} · Kazanç ${masteringResult.appliedGainDb >= 0 ? '+' : ''}${masteringResult.appliedGainDb} dB · Maks GR -${masteringResult.limiterReductionMaxDb} dB`,
+        Math.round(performance.now() - t0)
+      );
+    } else {
+      rollbacks.push({
+        stage: 'mastering',
+        moduleName: 'Mastering Stage Gate',
+        reason: masterGate.reason,
+        restoredMetric: masterGate.restoredMetric,
+        timestamp: new Date().toLocaleTimeString('tr-TR'),
+      });
+      mark(7, 'rolled_back', `Aşama geri alındı: ${masterGate.reason}`, Math.round(performance.now() - t0));
+    }
   }
-  await yieldFrame();
+  await yieldStep();
 
   // Step 9: Pre-Export 9-Point Mandatory Independent Quality Control
   t0 = performance.now();
@@ -360,20 +431,22 @@ export async function runOneClickPipeline(input: OrchestratorInput): Promise<Orc
     beforeAnalysis,
     preExportAfterAnalysis,
     rollbacks,
-    masteringResult.profile.targetLufs,
+    masteringProfile.targetLufs,
     currentBuf
   );
   mark(8, 'done', `Ön QC Kararı: ${preExportQcReport.overallStatus}`, Math.round(performance.now() - t0));
-  await yieldFrame();
+  await yieldStep();
 
   // Step 10: Rollback Verification, Safe Recovery & Independent QC Re-Audit
+  const hasExplicitUserOverrides =
+    hasUserMixing || hasUserMastering || Boolean(input.mixingControls?.bypass) || Boolean(input.masteringControls?.bypass);
   t0 = performance.now();
   mark(9, 'running', 'Seçici geri alma ve güvenlik kayıtları doğrulanıyor...');
-  if (!preExportQcReport.approved && input.settings.strictQcRollback) {
+  if (!preExportQcReport.approved && input.settings.strictQcRollback && !hasExplicitUserOverrides) {
     const failedSummary = preExportQcReport.failedChecks.map((c) => `${c.metric} (${c.afterValue})`).join('; ');
-    // Attempt non-destructive transparent recovery directly from untouched workingSource (zero EQ scoop, -1.2 dBTP guard only)
-    const recoveredBuf = cloneBuffer(workingSource);
-    applyTruePeakLimiter(recoveredBuf, masteringResult.profile.ceilingDbtp);
+    // Attempt non-destructive transparent recovery directly from immutable sourceBuffer (zero EQ scoop, -1.2 dBTP guard only)
+    const recoveredBuf = cloneBuffer(input.sourceBuffer);
+    applyTruePeakLimiter(recoveredBuf, masteringProfile.ceilingDbtp);
     const recoveredAnalysis = analyzeAudioBuffer(recoveredBuf, {
       fastMode: false,
       genreHint: manualGenreHint,
@@ -391,7 +464,7 @@ export async function runOneClickPipeline(input: OrchestratorInput): Promise<Orc
       beforeAnalysis,
       recoveredAnalysis,
       reAuditRollbacks,
-      masteringResult.profile.targetLufs,
+      masteringProfile.targetLufs,
       recoveredBuf
     );
 
@@ -424,7 +497,7 @@ export async function runOneClickPipeline(input: OrchestratorInput): Promise<Orc
       Math.max(1, Math.round(performance.now() - t0))
     );
   }
-  await yieldFrame();
+  await yieldStep();
 
   // Step 11: Post-Processing Source SHA-256 Integrity Check + Real 24-bit WAV Export + Post-Export Independent WAV Analysis & QC
   t0 = performance.now();
@@ -537,15 +610,20 @@ export async function runOneClickPipeline(input: OrchestratorInput): Promise<Orc
       );
 
       // Post-export independent analysis & QC directly on the re-opened, decoded 24-bit PCM WAV bytes
+      // Reuse `prepared.decodedBuffer` / `prepared.decodedHeader` decoded from `prepared.wavBytes` to avoid decoding twice.
       const postAudit = auditExportedWavBytes({
         wavBytes: prepared.wavBytes,
         beforeAnalysis,
         preExportAfterAnalysis,
         rollbacks,
-        targetLufs: masteringResult.profile.targetLufs,
+        targetLufs: masteringProfile.targetLufs,
         genreHint: manualGenreHint,
         expectedSampleFormat: 'PCM_INT_24',
         expectedSampleRate: input.settings.exportSampleRate,
+        preDecoded: {
+          buffer: prepared.decodedBuffer,
+          header: prepared.decodedHeader,
+        },
       });
 
       // Displayed final metrics come directly from the exported 24-bit WAV file
@@ -584,6 +662,7 @@ export async function runOneClickPipeline(input: OrchestratorInput): Promise<Orc
       } else {
         finalWavBytes = prepared.wavBytes;
         finalProcessedBuffer = postAudit.decodedBuffer;
+        currentBuf = postAudit.decodedBuffer;
         const cmp = postAudit.postExportComparison;
         mark(
           10,
@@ -612,7 +691,7 @@ export async function runOneClickPipeline(input: OrchestratorInput): Promise<Orc
       );
     }
   }
-  await yieldFrame();
+  await yieldStep();
 
   // Step 12: Summary Report (reports final measurements directly from exported WAV when verified)
   const totalProcessingMs = Math.max(10, Math.round(performance.now() - totalStart));
@@ -622,6 +701,11 @@ export async function runOneClickPipeline(input: OrchestratorInput): Promise<Orc
     `Tamamlandı (${(totalProcessingMs / 1000).toFixed(2)} sn) · Run ${runId} · ${beforeAnalysis.integratedLufs.toFixed(1)} -> ${afterAnalysis.integratedLufs.toFixed(1)} LUFS${finalMeasurementsSource === 'exported-wav' ? ' (Export WAV)' : ''}`,
     2
   );
+
+  // Guarantee returned processedBuffer is never aliased directly to immutable input.sourceBuffer
+  if (finalProcessedBuffer === input.sourceBuffer) {
+    finalProcessedBuffer = cloneBuffer(input.sourceBuffer);
+  }
 
   const session: ProjectSession = {
     id: `proj_${Date.now()}`,
@@ -640,14 +724,15 @@ export async function runOneClickPipeline(input: OrchestratorInput): Promise<Orc
     createdAt: new Date().toISOString(),
     beforeAnalysis,
     afterAnalysis,
+    decisionPlan,
     preExportAfterAnalysis,
     postExportComparison,
     finalMeasurementsSource,
-    repairModules: repairResult.modules,
-    mixingModules: mixingResult.modules,
-    masteringProfile: masteringResult.profile,
-    masteringModules: masteringResult.modules,
-    characterPreservationPct: masteringResult.characterPreservationPct,
+    repairModules,
+    mixingModules,
+    masteringProfile,
+    masteringModules,
+    characterPreservationPct,
     referenceComparison,
     qcReport,
     finalMasterVerification,
