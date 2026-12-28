@@ -9,3 +9,7 @@ coverage/
 *.zip
 .playwright-cli/
 .aistudio/
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/

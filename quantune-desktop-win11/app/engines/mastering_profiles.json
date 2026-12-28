@@ -1,0 +1,92 @@
+{
+  "policy": {
+    "nominalTargetLufs": -14,
+    "ceilingDbtp": -1.2,
+    "maxDrLoss": 1.8,
+    "minDynamicRangeDr": 6.5,
+    "maxLowMidNormalizedLossDb": 1.1,
+    "maxVocalHarshRiseDb": 0.75,
+    "minPhaseCorrelation": 0.5,
+    "maxPhaseDrop": 0.02,
+    "maxStereoWidthPct": 85,
+    "maxUnnecessaryWidthGainPct": 4.5,
+    "maxLimiterGainReductionDb": 1,
+    "maxClippedSamples": 2,
+    "maxPostExportLufsDeltaLu": 0.5,
+    "maxPostExportTruePeakDeltaDb": 0.35
+  },
+  "profiles": {
+    "deep-house": {
+      "id": "deep-house",
+      "name": "Deep House Adaptive Master",
+      "target_lufs": -14,
+      "ceiling_dbtp": -1.2,
+      "max_dr_loss": 1.8,
+      "min_phase_correlation": 0.5,
+      "stereo_width_target": 36,
+      "low_end_mono_hz": 115,
+      "sub_deficit_trigger_db": 4,
+      "low_mid_mud_trigger_db": 7.3
+    },
+    "afro-house": {
+      "id": "afro-house",
+      "name": "Afro House Adaptive Master",
+      "target_lufs": -14,
+      "ceiling_dbtp": -1.2,
+      "max_dr_loss": 1.8,
+      "min_phase_correlation": 0.5,
+      "stereo_width_target": 38,
+      "low_end_mono_hz": 120,
+      "sub_deficit_trigger_db": 4.6,
+      "low_mid_mud_trigger_db": 7.1
+    },
+    "arabic-deep-house": {
+      "id": "arabic-deep-house",
+      "name": "Arabic Deep House Adaptive Master",
+      "target_lufs": -14,
+      "ceiling_dbtp": -1.2,
+      "max_dr_loss": 1.8,
+      "min_phase_correlation": 0.5,
+      "stereo_width_target": 40,
+      "low_end_mono_hz": 115,
+      "sub_deficit_trigger_db": 4.1,
+      "low_mid_mud_trigger_db": 7.8
+    },
+    "melodic-house": {
+      "id": "melodic-house",
+      "name": "Melodic House Adaptive Master",
+      "target_lufs": -14,
+      "ceiling_dbtp": -1.2,
+      "max_dr_loss": 1.8,
+      "min_phase_correlation": 0.5,
+      "stereo_width_target": 42,
+      "low_end_mono_hz": 115,
+      "sub_deficit_trigger_db": 4.5,
+      "low_mid_mud_trigger_db": 7.2
+    },
+    "organic-house": {
+      "id": "organic-house",
+      "name": "Organic House Adaptive Master",
+      "target_lufs": -14,
+      "ceiling_dbtp": -1.2,
+      "max_dr_loss": 1.8,
+      "min_phase_correlation": 0.5,
+      "stereo_width_target": 38,
+      "low_end_mono_hz": 110,
+      "sub_deficit_trigger_db": 5.2,
+      "low_mid_mud_trigger_db": 8
+    },
+    "unknown-hybrid": {
+      "id": "unknown-hybrid",
+      "name": "Unknown / Hybrid Transparent Master",
+      "target_lufs": -14,
+      "ceiling_dbtp": -1.2,
+      "max_dr_loss": 1.8,
+      "min_phase_correlation": 0.5,
+      "stereo_width_target": 36,
+      "low_end_mono_hz": 110,
+      "sub_deficit_trigger_db": 5.5,
+      "low_mid_mud_trigger_db": 7.8
+    }
+  }
+}
