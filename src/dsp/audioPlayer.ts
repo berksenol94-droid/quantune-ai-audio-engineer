@@ -72,6 +72,7 @@ export class DualABAudioPlayer {
 
   private mode: ABMode = 'original';
   private loudnessMatched = true;
+  private originalCompensationDb = 0;
   private processedCompensationDb = 0;
   private referenceCompensationDb = 0;
   private monoSum = false;
@@ -131,8 +132,9 @@ export class DualABAudioPlayer {
     this.loopEndSec = norm.endSec;
     this.loopEnabled = norm.enabled;
 
-    // Compensate processed playback gain downward when loudness-matched A/B is active
+    // Bidirectional Equal-LUFS compensation: attenuate whichever of Original or Processed is louder (zero clipping)
     this.processedCompensationDb = lufsDifferenceDb > 0 ? -lufsDifferenceDb : 0;
+    this.originalCompensationDb = lufsDifferenceDb < 0 ? lufsDifferenceDb : 0;
     if (!processed && this.mode === 'processed') {
       this.mode = 'original';
     }
@@ -153,7 +155,10 @@ export class DualABAudioPlayer {
 
     const ctx = this.ensureContext();
     this.refAudioBuf = this.toAudioBuffer(ctx, reference);
-    this.referenceCompensationDb = lufsDifferenceDb > 0 ? -lufsDifferenceDb : 0;
+    // Align reference downward relative to the active A/B loudness anchor
+    const anchorOffset = this.originalCompensationDb; // <= 0 when original was louder than processed
+    const refRelativeToAnchor = lufsDifferenceDb - anchorOffset;
+    this.referenceCompensationDb = refRelativeToAnchor > 0 ? -refRelativeToAnchor : 0;
     if (wasPlaying) {
       void this.play(resumeAt);
     }
@@ -265,7 +270,8 @@ export class DualABAudioPlayer {
       Boolean(this.refAudioBuf),
       this.loudnessMatched,
       this.processedCompensationDb,
-      this.referenceCompensationDb
+      this.referenceCompensationDb,
+      this.originalCompensationDb
     );
     this.mode = matrix.activeMode;
 

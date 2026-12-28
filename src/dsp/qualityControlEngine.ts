@@ -546,6 +546,7 @@ export interface ExportedWavAuditParams {
     buffer: StereoBuffer;
     header: ParsedWavHeader;
   };
+  fastMode?: boolean;
 }
 
 export interface ExportedWavAuditResult {
@@ -581,7 +582,7 @@ export function auditExportedWavBytes(params: ExportedWavAuditParams): ExportedW
   }
 
   const exportedAnalysis = analyzeAudioBuffer(decodedBuffer, {
-    fastMode: false,
+    fastMode: Boolean(params.fastMode),
     genreHint: params.genreHint,
   });
 

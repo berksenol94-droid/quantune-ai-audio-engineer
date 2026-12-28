@@ -72,8 +72,11 @@ export function generateRunId(): string {
  * Full-data streaming FIPS 180-4 SHA-256 hash over 100% of PCM stereo samples
  * (fixed ~512 KB chunk window — zero strided skipping, zero non-SHA-256 fallback).
  */
-export async function computeBufferSha256(buf: StereoBuffer): Promise<string> {
-  return computeStereoBufferSha256(buf);
+export async function computeBufferSha256(
+  buf: StereoBuffer,
+  chunkSizeFrames?: number
+): Promise<string> {
+  return computeStereoBufferSha256(buf, chunkSizeFrames);
 }
 
 export interface OrchestratorInput {
@@ -183,7 +186,7 @@ export async function runOneClickPipeline(input: OrchestratorInput): Promise<Orc
   let t0 = performance.now();
   mark(0, 'running', `[${runId}] Orijinal verinin tamamı üzerinden akışlı SHA-256 hesaplanıyor...`);
   const [sourceSha256Before, sourceFileSha256Before] = await Promise.all([
-    computeBufferSha256(input.sourceBuffer),
+    computeBufferSha256(input.sourceBuffer, input.settings.chunkSizeFrames),
     input.sourceFile ? computeBlobSha256(input.sourceFile) : Promise.resolve(undefined),
   ]);
   const sha256 = sourceFileSha256Before ?? sourceSha256Before;
@@ -205,17 +208,24 @@ export async function runOneClickPipeline(input: OrchestratorInput): Promise<Orc
   );
   await yieldStep();
 
-  // Step 2: Technical Pre-Scan (read-only analysis directly on immutable sourceBuffer — zero clone)
+  // Step 2: Technical Pre-Scan (honors settings.fastPreScanMode; read-only directly on immutable sourceBuffer)
   t0 = performance.now();
-  mark(1, 'running', 'LUFS, 4x True Peak, Faz ve 8-bant spektrum ölçümü çalışıyor...');
+  const useFastPreScan = Boolean(input.settings.fastPreScanMode);
+  mark(
+    1,
+    'running',
+    useFastPreScan
+      ? `Hızlı Ön Tarama (${input.settings.chunkSizeFrames.toLocaleString('tr-TR')} örnek/chunk): LUFS, 4x True Peak, faz ve 8-bant ölçülüyor...`
+      : `Tam Derin Tarama (${input.settings.chunkSizeFrames.toLocaleString('tr-TR')} örnek/chunk): LUFS, 4x True Peak, faz ve zamansal Kick/Bas taraması...`
+  );
   const beforeAnalysis = analyzeAudioBuffer(input.sourceBuffer, {
-    fastMode: false,
+    fastMode: useFastPreScan,
     genreHint: input.settings.genreOverride === 'auto' ? undefined : input.settings.genreOverride,
   });
   mark(
     1,
     'done',
-    `${beforeAnalysis.integratedLufs.toFixed(1)} LUFS · ${beforeAnalysis.truePeakDbtp.toFixed(2)} dBTP · Faz ${beforeAnalysis.phaseCorrelation.toFixed(2)}`,
+    `${beforeAnalysis.integratedLufs.toFixed(1)} LUFS · ${beforeAnalysis.truePeakDbtp.toFixed(2)} dBTP · Faz ${beforeAnalysis.phaseCorrelation.toFixed(2)}${useFastPreScan ? ' (Hızlı Ön Tarama)' : ' (Derin Tarama)'}`,
     beforeAnalysis.preScanDurationMs
   );
   await yieldStep();
@@ -235,7 +245,13 @@ export async function runOneClickPipeline(input: OrchestratorInput): Promise<Orc
 
   // Step 4: Targeted Deep Analysis & Issue Detection
   t0 = performance.now();
-  mark(3, 'running', 'Rezonans, clipping ve spektral sorunlar taranıyor...');
+  mark(
+    3,
+    'running',
+    useFastPreScan
+      ? 'Hızlı ön tarama sonuçları ve riskli kesitler derleniyor...'
+      : 'Rezonans, clipping, Kick/Bas çakışması ve 48-çerçeve derin spektral tarama derleniyor...'
+  );
   mark(
     3,
     'done',
@@ -424,7 +440,7 @@ export async function runOneClickPipeline(input: OrchestratorInput): Promise<Orc
   const manualGenreHint =
     input.settings.genreOverride === 'auto' ? undefined : input.settings.genreOverride;
   let preExportAfterAnalysis = analyzeAudioBuffer(currentBuf, {
-    fastMode: false,
+    fastMode: useFastPreScan,
     genreHint: manualGenreHint,
   });
   let preExportQcReport = runIndependentQualityAudit(
@@ -448,7 +464,7 @@ export async function runOneClickPipeline(input: OrchestratorInput): Promise<Orc
     const recoveredBuf = cloneBuffer(input.sourceBuffer);
     applyTruePeakLimiter(recoveredBuf, masteringProfile.ceilingDbtp);
     const recoveredAnalysis = analyzeAudioBuffer(recoveredBuf, {
-      fastMode: false,
+      fastMode: useFastPreScan,
       genreHint: manualGenreHint,
     });
     const recoveryRollback: RollbackEvent = {
@@ -516,7 +532,7 @@ export async function runOneClickPipeline(input: OrchestratorInput): Promise<Orc
 
   // Re-hash 100% of original sourceBuffer (PCM) AND original sourceFile (if present) AFTER full pipeline execution
   const [sourceSha256After, sourceFileSha256After] = await Promise.all([
-    computeBufferSha256(input.sourceBuffer),
+    computeBufferSha256(input.sourceBuffer, input.settings.chunkSizeFrames),
     input.sourceFile ? computeBlobSha256(input.sourceFile) : Promise.resolve(undefined),
   ]);
 
@@ -606,7 +622,9 @@ export async function runOneClickPipeline(input: OrchestratorInput): Promise<Orc
       const prepared = await prepareFinalMasterBuffer(
         currentBuf,
         input.settings.exportSampleRate,
-        runId
+        runId,
+        input.settings.chunkSizeFrames,
+        input.signal
       );
 
       // Post-export independent analysis & QC directly on the re-opened, decoded 24-bit PCM WAV bytes
@@ -624,6 +642,7 @@ export async function runOneClickPipeline(input: OrchestratorInput): Promise<Orc
           buffer: prepared.decodedBuffer,
           header: prepared.decodedHeader,
         },
+        fastMode: useFastPreScan,
       });
 
       // Displayed final metrics come directly from the exported 24-bit WAV file

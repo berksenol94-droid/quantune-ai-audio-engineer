@@ -1,6 +1,6 @@
 import express from 'express';
 import { createServer as createViteServer } from 'vite';
-import { spawn, spawnSync } from 'node:child_process';
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -15,6 +15,31 @@ import { isPipelineCancelledError } from './src/dsp/runtimeSafety';
 const PORT = Number(process.env.PORT) || 3000;
 const isProd = process.env.NODE_ENV === 'production';
 const FFMPEG_AVAILABLE = spawnSync('ffmpeg', ['-version'], { stdio: 'ignore' }).status === 0;
+const MAX_CONCURRENT_FFMPEG_JOBS = Math.max(1, Number(process.env.QUANTUNE_MAX_FFMPEG_JOBS) || 2);
+const MAX_SERVER_RSS_MIB = Math.max(512, Number(process.env.QUANTUNE_MAX_SERVER_RSS_MIB) || 1600);
+let activeFfmpegJobs = 0;
+
+function acquireFfmpegSlot(res: express.Response): boolean {
+  const rssMiB = process.memoryUsage().rss / (1024 * 1024);
+  if (rssMiB > MAX_SERVER_RSS_MIB) {
+    res.status(503).json({
+      error: `Sunucu bellek kullanımı (${rssMiB.toFixed(0)} MiB) güvenlik sınırını (${MAX_SERVER_RSS_MIB} MiB) aşıyor — sistem koruması nedeniyle FFmpeg işlemi reddedildi.`,
+    });
+    return false;
+  }
+  if (activeFfmpegJobs >= MAX_CONCURRENT_FFMPEG_JOBS) {
+    res.status(429).json({
+      error: `Eşzamanlı FFmpeg iş sınırı (${MAX_CONCURRENT_FFMPEG_JOBS}) dolu — 8 GB RAM kararlılığı için lütfen mevcut export işleminin bitmesini bekleyin.`,
+    });
+    return false;
+  }
+  activeFfmpegJobs++;
+  return true;
+}
+
+function releaseFfmpegSlot(): void {
+  activeFfmpegJobs = Math.max(0, activeFfmpegJobs - 1);
+}
 
 function streamFileSha256(filePath: string): Promise<{ sha256: string; byteLength: number }> {
   return new Promise((resolve, reject) => {
@@ -39,65 +64,81 @@ async function startServer() {
   // Isolated backend API router (decoupled from Vite frontend middleware)
   const apiRouter = express.Router();
 
-  // Accept raw WAV binary up to 120MB for local FFmpeg transcoding to MP3 320kbps or FLAC 24-bit
+  // Hardened /transcode route: enforces FFmpeg concurrency/memory limits + independent re-open QC (no unverified bypass)
   apiRouter.post(
     '/transcode',
     express.raw({ type: ['audio/wav', 'application/octet-stream'], limit: '120mb' }),
     async (req, res) => {
       const format = String(req.query.format || 'mp3').toLowerCase();
-      const allowed = new Set(['mp3', 'flac']);
+      const allowed = new Set(['mp3', 'flac', 'wav24', 'wav16']);
       if (!allowed.has(format)) {
-        res.status(400).json({ error: 'Unsupported format. Use mp3 or flac.' });
+        res.status(400).json({ error: 'Desteklenmeyen format. wav24, wav16, mp3 veya flac kullanın.' });
+        return;
+      }
+
+      const srRaw = Number(req.query.sampleRate || 48000);
+      if (srRaw !== 44100 && srRaw !== 48000) {
+        res.status(400).json({ error: 'Desteklenmeyen örnekleme hızı. 44100 veya 48000 Hz kullanın.' });
         return;
       }
 
       if (!FFMPEG_AVAILABLE) {
-        res.status(503).json({ error: 'FFmpeg PATH üzerinde bulunamadı; MP3/FLAC dönüşümü devre dışı.' });
+        res.status(503).json({ error: 'FFmpeg PATH üzerinde bulunamadı; dönüştürme devre dışı.' });
         return;
       }
 
       const rawBuffer = req.body;
       if (!Buffer.isBuffer(rawBuffer) || rawBuffer.length < 44) {
-        res.status(400).json({ error: 'Invalid WAV payload.' });
+        res.status(400).json({ error: 'Geçersiz WAV verisi (< 44 bayt).' });
         return;
       }
 
-      const id = crypto.randomBytes(8).toString('hex');
-      const tmpDir = os.tmpdir();
-      const inputPath = path.join(tmpDir, `quantune_in_${id}.wav`);
-      const outputPath = path.join(tmpDir, `quantune_out_${id}.${format}`);
+      if (!acquireFfmpegSlot(res)) return;
+
+      const abortCtrl = new AbortController();
+      const onClose = () => {
+        if (!res.writableEnded) abortCtrl.abort();
+      };
+      res.on('close', onClose);
 
       try {
-        await fs.promises.writeFile(inputPath, rawBuffer);
-
-        const ffmpegArgs =
-          format === 'mp3'
-            ? ['-y', '-i', inputPath, '-codec:a', 'libmp3lame', '-b:a', '320k', '-ar', '48000', outputPath]
-            : ['-y', '-i', inputPath, '-codec:a', 'flac', '-sample_fmt', 's32', '-ar', '48000', '-compression_level', '5', outputPath];
-
-        await new Promise<void>((resolve, reject) => {
-          const proc = spawn('ffmpeg', ffmpegArgs, { stdio: ['ignore', 'ignore', 'pipe'] });
-          let stderr = '';
-          proc.stderr.on('data', (chunk) => {
-            stderr += chunk.toString();
-          });
-          proc.on('error', (err) => reject(err));
-          proc.on('close', (code) => {
-            if (code === 0) resolve();
-            else reject(new Error(`FFmpeg exited with code ${code}: ${stderr.slice(-300)}`));
-          });
+        const result = await generateAndVerifyRealExportFile({
+          inputWavBytes: rawBuffer,
+          format: format as 'wav24' | 'wav16' | 'mp3' | 'flac',
+          sampleRate: srRaw,
+          runId: `tr_${crypto.randomBytes(6).toString('hex')}`,
+          sourceFileName: 'quantune_master',
+          signal: abortCtrl.signal,
         });
 
-        const outBuf = await fs.promises.readFile(outputPath);
-        res.setHeader('Content-Type', format === 'mp3' ? 'audio/mpeg' : 'audio/flac');
-        res.setHeader('Content-Disposition', `attachment; filename="quantune_master.${format}"`);
-        res.send(outBuf);
+        if (abortCtrl.signal.aborted || res.writableEnded) return;
+
+        if (!result.verification.qcApproved || !result.outputBytes) {
+          res.status(422).json({
+            error:
+              result.verification.blockReason ||
+              'Yeniden açılan dönüştürme dosyası bağımsız QC onayından geçemedi — indirme engellendi.',
+            verification: result.verification,
+          });
+          return;
+        }
+
+        const encodedMeta = Buffer.from(JSON.stringify(result.verification), 'utf8').toString('base64');
+        res.setHeader('Content-Type', result.verification.mimeType);
+        res.setHeader('Content-Disposition', `attachment; filename="${result.verification.fileName}"`);
+        res.setHeader('X-Quantune-Export-Verify', encodedMeta);
+        res.setHeader('Access-Control-Expose-Headers', 'X-Quantune-Export-Verify');
+        res.send(result.outputBytes);
       } catch (err) {
+        if (isPipelineCancelledError(err) || abortCtrl.signal.aborted) {
+          if (!res.headersSent) res.status(499).json({ error: 'Dönüştürme iptal edildi.' });
+          return;
+        }
         const message = err instanceof Error ? err.message : 'Transcode failed';
-        res.status(500).json({ error: message });
+        if (!res.headersSent) res.status(500).json({ error: message });
       } finally {
-        fs.promises.unlink(inputPath).catch(() => {});
-        fs.promises.unlink(outputPath).catch(() => {});
+        res.off('close', onClose);
+        releaseFfmpegSlot();
       }
     }
   );
@@ -220,6 +261,8 @@ async function startServer() {
         }
       }
 
+      if (!acquireFfmpegSlot(res)) return;
+
       // Propagate client disconnect / cancellation directly into FFmpeg child process so temp files clean up immediately
       const abortCtrl = new AbortController();
       const onClose = () => {
@@ -274,6 +317,7 @@ async function startServer() {
         }
       } finally {
         res.off('close', onClose);
+        releaseFfmpegSlot();
       }
     }
   );
@@ -287,6 +331,11 @@ async function startServer() {
       ffprobe: caps.ffprobeAvailable,
       encoders: caps.encoders,
       platform: process.platform,
+      ffmpegConcurrency: {
+        active: activeFfmpegJobs,
+        max: MAX_CONCURRENT_FFMPEG_JOBS,
+      },
+      maxServerRssMiB: MAX_SERVER_RSS_MIB,
     });
   });
 

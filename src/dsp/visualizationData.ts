@@ -520,7 +520,7 @@ export function buildSevenAxisFindings(
       secondaryMetrics: `Oran %${before.clippingRatioPct} · Distorsiyon %${before.distortionEstimatePct.toFixed(2)} · ${before.problemSegments.length} kesit`,
       confidencePct: clipConf.pct,
       confidenceLevel: clipConf.level,
-      evidence: `4x Catmull-Rom oversampled inter-sample True Peak taraması (${before.truePeakMethod}) ve örnek bazlı clipping sayımı.`,
+      evidence: `ITU-R BS.1770-4 48-tap 4x polyphase FIR inter-sample True Peak taraması (${before.truePeakMethod}) ve örnek bazlı clipping sayımı.`,
       recommendedAction: clipAction,
       afterMeasurement: after ? `Sonra: ${after.truePeakDbtp.toFixed(2)} dBTP · ${after.clippedSamples} sample` : undefined,
     },

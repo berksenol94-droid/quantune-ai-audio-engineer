@@ -268,7 +268,10 @@ export function computeStereoBufferSha256Sync(buf: StereoBuffer): string {
  * Yields periodically on large multi-minute tracks so the UI remains responsive and
  * peak extra memory stays fixed at ~512 KB (safe for 8 GB RAM systems).
  */
-export async function computeStereoBufferSha256(buf: StereoBuffer): Promise<string> {
+export async function computeStereoBufferSha256(
+  buf: StereoBuffer,
+  chunkFramesOverride?: number
+): Promise<string> {
   const numFrames = Math.min(buf.left.length, buf.right.length);
   const hasher = new StreamingSha256();
 
@@ -279,7 +282,11 @@ export async function computeStereoBufferSha256(buf: StereoBuffer): Promise<stri
   hv.setUint32(8, numFrames >>> 0, true);
   hasher.update(header);
 
-  const chunkFrames = Math.min(PCM_HASH_CHUNK_FRAMES, Math.max(1, numFrames));
+  const requestedChunk =
+    chunkFramesOverride && Number.isFinite(chunkFramesOverride)
+      ? Math.max(4096, Math.min(PCM_HASH_CHUNK_FRAMES, Math.floor(chunkFramesOverride)))
+      : PCM_HASH_CHUNK_FRAMES;
+  const chunkFrames = Math.min(requestedChunk, Math.max(1, numFrames));
   const scratch = new Uint8Array(chunkFrames * 8);
   const sv = new DataView(scratch.buffer);
 

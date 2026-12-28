@@ -197,8 +197,48 @@ export function computeLoopedPlaybackTime(
   return (safeStart + safeElapsed) % durationSec;
 }
 
+export interface BidirectionalAbcCompensation {
+  originalCompensationDb: number;
+  processedCompensationDb: number;
+  referenceCompensationDb: number;
+  anchorLufs: number;
+}
+
 /**
- * Computes mutually exclusive A/B/C playback gains with loudness-matching compensation
+ * Computes strictly non-positive (<= 0 dB) downward loudness-matching offsets across A/B/C
+ * so neither original, processed, nor reference is ever boosted above 0 dBFS.
+ * When original is louder than processed (e.g. -8 vs -14 LUFS), original is attenuated by -6 dB.
+ * When processed is louder than original (e.g. -14 vs -18 LUFS), processed is attenuated by -4 dB.
+ */
+export function computeBidirectionalAbcCompensation(
+  originalLufs: number,
+  processedLufs?: number | null,
+  referenceLufs?: number | null
+): BidirectionalAbcCompensation {
+  const safeOrig = Number.isFinite(originalLufs) ? originalLufs : -14;
+  const hasProc = typeof processedLufs === 'number' && Number.isFinite(processedLufs);
+  const hasRef = typeof referenceLufs === 'number' && Number.isFinite(referenceLufs);
+
+  // Anchor A/B to the quieter of Original and Processed so A/B comparison is strictly Equal-LUFS in both directions
+  const abAnchor = hasProc ? Math.min(safeOrig, processedLufs!) : safeOrig;
+  // If reference is louder than abAnchor, attenuate reference down to abAnchor.
+  // If reference is quieter than abAnchor, keep A/B aligned cleanly and clamp within [-24, 0].
+  const clampDown = (db: number) => (Number.isFinite(db) ? Math.max(-24, Math.min(0, Number(db.toFixed(2)))) : 0);
+
+  const originalCompensationDb = hasProc ? clampDown(abAnchor - safeOrig) : 0;
+  const processedCompensationDb = hasProc ? clampDown(abAnchor - processedLufs!) : 0;
+  const referenceCompensationDb = hasRef ? clampDown(abAnchor - referenceLufs!) : 0;
+
+  return {
+    originalCompensationDb,
+    processedCompensationDb,
+    referenceCompensationDb,
+    anchorLufs: Number(abAnchor.toFixed(2)),
+  };
+}
+
+/**
+ * Computes mutually exclusive A/B/C playback gains with bidirectional loudness-matching compensation
  * (compensating louder sources downward so playback never clips digitally).
  */
 export function computeAbcGainMatrix(
@@ -207,19 +247,21 @@ export function computeAbcGainMatrix(
   hasReference: boolean,
   loudnessMatched: boolean,
   processedCompensationDb: number,
-  referenceCompensationDb: number
+  referenceCompensationDb: number,
+  originalCompensationDb = 0
 ): AbcGainMatrix {
   let activeMode: MonitorSourceMode = requestedMode;
   if (activeMode === 'processed' && !hasProcessed) activeMode = 'original';
   if (activeMode === 'reference' && !hasReference) activeMode = hasProcessed ? 'processed' : 'original';
 
   const clampComp = (db: number) => (Number.isFinite(db) ? Math.max(-24, Math.min(0, db)) : 0);
+  const origLinear = loudnessMatched ? dbToLinear(clampComp(originalCompensationDb)) : 1.0;
   const procLinear = loudnessMatched ? dbToLinear(clampComp(processedCompensationDb)) : 1.0;
   const refLinear = loudnessMatched ? dbToLinear(clampComp(referenceCompensationDb)) : 1.0;
 
   return {
     activeMode,
-    originalGain: activeMode === 'original' ? 1.0 : 0.0,
+    originalGain: activeMode === 'original' ? origLinear : 0.0,
     processedGain: activeMode === 'processed' && hasProcessed ? procLinear : 0.0,
     referenceGain: activeMode === 'reference' && hasReference ? refLinear : 0.0,
   };

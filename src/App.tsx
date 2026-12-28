@@ -253,7 +253,9 @@ export default function App() {
     return () => window.clearInterval(id);
   }, [isProcessing]);
 
-  const [disabledRepairModules, setDisabledRepairModules] = useState<Set<string>>(() => new Set());
+  const [disabledRepairModules, setDisabledRepairModules] = useState<Set<string>>(
+    () => new Set(['resonance-removal'])
+  );
   const [stems, setStems] = useState<StemTrack[]>([]);
   const [mixingControls, setMixingControls] = useState<MixingControlsState>(createDefaultMixingControls);
   const [masteringControls, setMasteringControls] = useState<MasteringControlsState>(createDefaultMasteringControls);
@@ -821,13 +823,20 @@ export default function App() {
   const activeLufsCompensationDb = useMemo(() => {
     const baseLufs = session?.beforeAnalysis.integratedLufs ?? previewAnalysis?.integratedLufs;
     if (baseLufs === undefined) return null;
-    if (abMode === 'processed' && session) {
-      const diff = session.afterAnalysis.integratedLufs - baseLufs;
-      return diff > 0 ? -diff : 0;
+    const procLufs = session?.afterAnalysis.integratedLufs;
+    const abAnchor = procLufs !== undefined ? Math.min(baseLufs, procLufs) : baseLufs;
+
+    if (abMode === 'original' && procLufs !== undefined) {
+      const comp = abAnchor - baseLufs; // <= 0 when original is louder than processed
+      return comp < -0.05 ? Number(Math.max(-24, comp).toFixed(2)) : 0;
+    }
+    if (abMode === 'processed' && procLufs !== undefined) {
+      const comp = abAnchor - procLufs; // <= 0 when processed is louder than original
+      return comp < -0.05 ? Number(Math.max(-24, comp).toFixed(2)) : 0;
     }
     if (abMode === 'reference' && referenceAudio) {
-      const diff = referenceAudio.analysis.integratedLufs - baseLufs;
-      return diff > 0 ? -diff : 0;
+      const comp = abAnchor - referenceAudio.analysis.integratedLufs;
+      return comp < -0.05 ? Number(Math.max(-24, comp).toFixed(2)) : 0;
     }
     return null;
   }, [abMode, session, previewAnalysis, referenceAudio]);
@@ -1112,7 +1121,44 @@ export default function App() {
 
   const handleAddStem = async (file: File, role: StemRole) => {
     try {
+      const headerSlice = file.size >= 12 ? new Uint8Array(await file.slice(0, 16).arrayBuffer()) : undefined;
+      const preCheck = validateUploadedAudioFile(
+        { name: file.name, size: file.size, type: file.type },
+        headerSlice
+      );
+      if (!preCheck.valid) {
+        pushNotification(
+          'error',
+          'Geçersiz veya bozuk stem dosyası reddedildi',
+          preCheck.error || 'Geçerli bir WAV, MP3 veya FLAC stem dosyası seçin.'
+        );
+        return;
+      }
+
       const buf = await decodeAudioFile(file);
+      const bufCheck = validateStereoBufferSafety(buf);
+      if (!bufCheck.valid) {
+        pushNotification('error', 'Stem ses verisi bozuk', bufCheck.error || 'Stem tamponu doğrulanamadı.');
+        return;
+      }
+      const totalFramesWithStem =
+        (sourceBuffer?.left.length ?? 0) +
+        stems.reduce((acc, s) => acc + s.buffer.left.length, 0) +
+        buf.left.length;
+      const memGuard = evaluateMemoryBudgetGuard({
+        frameCount: Math.max(buf.left.length, Math.round(totalFramesWithStem * 0.55)),
+        sampleRate: buf.sampleRate,
+        ramBudgetGb: settings.ramBudgetGb,
+      });
+      if (!memGuard.allowed) {
+        pushNotification(
+          'error',
+          'Stem bellek güvenlik sınırını aşıyor',
+          memGuard.blockReason || '8 GB RAM koruması nedeniyle ek stem yüklemesi durduruldu.'
+        );
+        return;
+      }
+
       setStems((prev) => [
         ...prev,
         {
@@ -1126,7 +1172,7 @@ export default function App() {
           solo: false,
         },
       ]);
-      pushNotification('success', `Stem eklendi: ${file.name}`, `Rol: ${role}`);
+      pushNotification('success', `Stem eklendi: ${file.name}`, `Rol: ${role} · Güvenlik ve bellek doğrulaması geçti`);
     } catch {
       pushNotification('error', 'Stem dosyası çözümlenemedi', 'Geçerli bir WAV, MP3 veya FLAC dosyası seçin.');
     }
@@ -1134,13 +1180,46 @@ export default function App() {
 
   const handleUploadReference = async (file: File) => {
     try {
+      const headerSlice = file.size >= 12 ? new Uint8Array(await file.slice(0, 16).arrayBuffer()) : undefined;
+      const preCheck = validateUploadedAudioFile(
+        { name: file.name, size: file.size, type: file.type },
+        headerSlice
+      );
+      if (!preCheck.valid) {
+        pushNotification(
+          'error',
+          'Geçersiz veya bozuk referans dosyası reddedildi',
+          preCheck.error || 'Geçerli bir WAV, MP3 veya FLAC referans dosyası seçin.'
+        );
+        return;
+      }
+
       const buf = await decodeAudioFile(file);
-      const analysis = analyzeAudioBuffer(buf, { fastMode: true });
+      const bufCheck = validateStereoBufferSafety(buf);
+      if (!bufCheck.valid) {
+        pushNotification('error', 'Referans ses verisi bozuk', bufCheck.error || 'Referans tamponu doğrulanamadı.');
+        return;
+      }
+      const memGuard = evaluateMemoryBudgetGuard({
+        frameCount: buf.left.length,
+        sampleRate: buf.sampleRate,
+        ramBudgetGb: settings.ramBudgetGb,
+      });
+      if (!memGuard.allowed) {
+        pushNotification(
+          'error',
+          'Referans dosyası bellek güvenlik sınırını aşıyor',
+          memGuard.blockReason || '8 GB RAM koruması nedeniyle referans yüklemesi durduruldu.'
+        );
+        return;
+      }
+
+      const analysis = analyzeAudioBuffer(buf, { fastMode: settings.fastPreScanMode });
       setReferenceAudio({ name: file.name, origin: 'user', buffer: buf, analysis });
       pushNotification(
         'success',
         `Referans parça yüklendi: ${file.name}`,
-        'Transport Dock üzerindeki C · Referans kanalı dinlemeye açıldı.'
+        'Transport Dock üzerindeki C · Referans kanalı güvenlik doğrulamasıyla dinlemeye açıldı.'
       );
     } catch {
       pushNotification('error', 'Referans ses dosyası okunamadı', 'Geçerli bir ses dosyası deneyin.');

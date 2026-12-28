@@ -418,6 +418,11 @@ export function measureLufsAndLra(buf: StereoBuffer): { integratedLufs: number; 
     let subSum = 0;
     let subCount = 0;
 
+    const stRing = new Float64Array(30); // 30 x 100 ms = 3.0 s EBU R128 short-term window
+    let stPos = 0;
+    let stFilled = 0;
+    const shortTermEnergies: number[] = [];
+
     for (let i = 0; i < n; i++) {
       const xL = buf.left[i];
       const sL = Math.fround(sb0 * xL + sb1 * sx1L + sb2 * sx2L - sa1 * sy1L - sa2 * sy2L);
@@ -437,13 +442,26 @@ export function measureLufsAndLra(buf: StereoBuffer): { integratedLufs: number; 
         subRing[ringPos] = subSum;
         ringPos = (ringPos + 1) & 3;
         hopsFilled++;
+
+        stRing[stPos] = subSum;
+        stPos = (stPos + 1) % 30;
+        stFilled++;
+
         subSum = 0;
         subCount = 0;
         if (hopsFilled >= 4) {
           blockEnergies.push((subRing[0] + subRing[1] + subRing[2] + subRing[3]) / blockSamples);
         }
+        if (stFilled >= 30) {
+          let stSum = 0;
+          for (let k = 0; k < 30; k++) stSum += stRing[k];
+          shortTermEnergies.push(stSum / (hopSamples * 30));
+        }
       }
     }
+
+    // Store short-term energies for EBU R128 LRA computation below
+    (blockEnergies as number[] & { _shortTerm?: number[] })._shortTerm = shortTermEnergies;
   } else {
     // General fallback for non-multiple block/hop sample rates (ring size = blockSamples, ~150 KB)
     const ring = new Float64Array(blockSamples);
@@ -492,13 +510,25 @@ export function measureLufsAndLra(buf: StereoBuffer): { integratedLufs: number; 
 
   const integratedLufs = -0.691 + 10 * Math.log10(Math.max(1e-12, finalMean));
 
-  // Loudness Range (10th to 95th percentile of short-term loudness values)
-  const blockLufs = aboveAbs
-    .map((z) => -0.691 + 10 * Math.log10(Math.max(1e-12, z)))
-    .sort((a, b) => a - b);
-  const p10 = blockLufs[Math.floor(blockLufs.length * 0.1)] ?? integratedLufs;
-  const p95 = blockLufs[Math.min(blockLufs.length - 1, Math.floor(blockLufs.length * 0.95))] ?? integratedLufs;
-  const lraLu = Math.max(0, p95 - p10);
+  // EBU R128 / Tech 3342 Loudness Range (LRA):
+  // Uses 3-second short-term loudness blocks with -70 LUFS absolute gate and -20 LU relative gate,
+  // then computes 95th minus 10th percentile. Falls back to 400 ms blocks on clips shorter than 3.0 s.
+  const rawShortTerm = (blockEnergies as number[] & { _shortTerm?: number[] })._shortTerm;
+  const lraSource = rawShortTerm && rawShortTerm.length >= 2 ? rawShortTerm : blockEnergies;
+  const stAboveAbs = lraSource.filter((z) => z > absGate);
+  let lraLu = 0;
+  if (stAboveAbs.length >= 2) {
+    const stMeanAbs = stAboveAbs.reduce((a, b) => a + b, 0) / stAboveAbs.length;
+    const stRelGateLufs = -0.691 + 10 * Math.log10(Math.max(1e-12, stMeanAbs)) - 20;
+    const stRelGate = Math.pow(10, (stRelGateLufs + 0.691) / 10);
+    const stGated = stAboveAbs.filter((z) => z > stRelGate);
+    const lraPool = (stGated.length >= 2 ? stGated : stAboveAbs)
+      .map((z) => -0.691 + 10 * Math.log10(Math.max(1e-12, z)))
+      .sort((a, b) => a - b);
+    const p10Idx = Math.floor((lraPool.length - 1) * 0.1);
+    const p95Idx = Math.min(lraPool.length - 1, Math.floor((lraPool.length - 1) * 0.95));
+    lraLu = Math.max(0, (lraPool[p95Idx] ?? integratedLufs) - (lraPool[p10Idx] ?? integratedLufs));
+  }
 
   return {
     integratedLufs: Number(integratedLufs.toFixed(2)),
@@ -506,35 +536,100 @@ export function measureLufsAndLra(buf: StereoBuffer): { integratedLufs: number; 
   };
 }
 
+// ITU-R BS.1770-4 Annex 2 48-tap 4x polyphase FIR interpolation kernels (3 inter-sample phases x 12 taps).
+// Phase 0 is exact original sample; phases 1, 2, 3 evaluate +0.25, +0.50, +0.75 sample offsets.
+const BS1770_TP_PHASES: readonly (readonly number[])[] = [
+  // Phase 1 (+0.25)
+  [
+    0.001708984375, -0.0291748046875, 0.0189208984375, -0.00830078125,
+    0.048583984375, -0.1573486328125, 0.9163818359375, 0.2896728515625,
+    -0.114990234375, 0.056396484375, -0.0247802734375, 0.0029296875,
+  ],
+  // Phase 2 (+0.50, symmetric half-band)
+  [
+    -0.0037841796875, 0.0135498046875, -0.03271484375, 0.0684814453125,
+    -0.1455078125, 0.60009765625, 0.60009765625, -0.1455078125,
+    0.0684814453125, -0.03271484375, 0.0135498046875, -0.0037841796875,
+  ],
+  // Phase 3 (+0.75, mirror of Phase 1)
+  [
+    0.0029296875, -0.0247802734375, 0.056396484375, -0.114990234375,
+    0.2896728515625, 0.9163818359375, -0.1573486328125, 0.048583984375,
+    -0.00830078125, 0.0189208984375, -0.0291748046875, 0.001708984375,
+  ],
+];
+
+// Normalize each polyphase kernel to exact unity DC gain once at module load
+const BS1770_TP_KERNELS: readonly Float64Array[] = BS1770_TP_PHASES.map((phase) => {
+  const sum = phase.reduce((a, b) => a + b, 0);
+  const out = new Float64Array(phase.length);
+  for (let k = 0; k < phase.length; k++) out[k] = phase[k] / sum;
+  return out;
+});
+
 /**
- * 4x Cubic Catmull-Rom oversampled True Peak measurement in dBTP.
+ * Evaluates the 4x ITU-R BS.1770-4 polyphase FIR interpolated True Peak magnitude around index `i`.
+ */
+export function evaluateSampleTruePeak4x(ch: Float32Array, i: number): number {
+  const n = ch.length;
+  let localMax = Math.abs(ch[i]);
+  if (i < 5 || i >= n - 6) return localMax;
+  for (let p = 0; p < 3; p++) {
+    const k = BS1770_TP_KERNELS[p];
+    const v =
+      ch[i - 5] * k[0] +
+      ch[i - 4] * k[1] +
+      ch[i - 3] * k[2] +
+      ch[i - 2] * k[3] +
+      ch[i - 1] * k[4] +
+      ch[i] * k[5] +
+      ch[i + 1] * k[6] +
+      ch[i + 2] * k[7] +
+      ch[i + 3] * k[8] +
+      ch[i + 4] * k[9] +
+      ch[i + 5] * k[10] +
+      ch[i + 6] * k[11];
+    const av = Math.abs(v);
+    if (av > localMax) localMax = av;
+  }
+  return localMax;
+}
+
+/**
+ * ITU-R BS.1770-4 48-tap 4x Polyphase FIR oversampled True Peak measurement in dBTP.
  */
 export function measureTruePeakDbtp(buf: StereoBuffer): number {
   let maxPeak = 0;
+  const k0 = BS1770_TP_KERNELS[0];
+  const k1 = BS1770_TP_KERNELS[1];
+  const k2 = BS1770_TP_KERNELS[2];
 
   const scanChannel = (ch: Float32Array) => {
     const n = ch.length;
     for (let i = 0; i < n; i++) {
       const v = Math.abs(ch[i]);
       if (v > maxPeak) maxPeak = v;
-      if (i >= 1 && i < n - 2) {
-        const y0 = ch[i - 1];
-        const y1 = ch[i];
-        const y2 = ch[i + 1];
-        const y3 = ch[i + 2];
-        // Evaluate at t = 0.25, 0.5, 0.75
-        for (let step = 1; step <= 3; step++) {
-          const t = step * 0.25;
-          const t2 = t * t;
-          const t3 = t2 * t;
-          const interp =
-            0.5 *
-            (2 * y1 +
-              (-y0 + y2) * t +
-              (2 * y0 - 5 * y1 + 4 * y2 - y3) * t2 +
-              (-y0 + 3 * y1 - 3 * y2 + y3) * t3);
-          const absI = Math.abs(interp);
-          if (absI > maxPeak) maxPeak = absI;
+      // Fast pre-screen: only evaluate 3x12-tap FIR when neighborhood amplitude could plausibly exceed current maxPeak
+      if (i >= 5 && i < n - 6) {
+        const rough = Math.max(v, Math.abs(ch[i + 1]), Math.abs(ch[i - 1]));
+        if (rough * 1.45 > maxPeak) {
+          const s0 = ch[i - 5], s1 = ch[i - 4], s2 = ch[i - 3], s3 = ch[i - 2], s4 = ch[i - 1], s5 = ch[i];
+          const s6 = ch[i + 1], s7 = ch[i + 2], s8 = ch[i + 3], s9 = ch[i + 4], s10 = ch[i + 5], s11 = ch[i + 6];
+          const p1 = Math.abs(
+            s0 * k0[0] + s1 * k0[1] + s2 * k0[2] + s3 * k0[3] + s4 * k0[4] + s5 * k0[5] +
+            s6 * k0[6] + s7 * k0[7] + s8 * k0[8] + s9 * k0[9] + s10 * k0[10] + s11 * k0[11]
+          );
+          if (p1 > maxPeak) maxPeak = p1;
+          const p2 = Math.abs(
+            s0 * k1[0] + s1 * k1[1] + s2 * k1[2] + s3 * k1[3] + s4 * k1[4] + s5 * k1[5] +
+            s6 * k1[6] + s7 * k1[7] + s8 * k1[8] + s9 * k1[9] + s10 * k1[10] + s11 * k1[11]
+          );
+          if (p2 > maxPeak) maxPeak = p2;
+          const p3 = Math.abs(
+            s0 * k2[0] + s1 * k2[1] + s2 * k2[2] + s3 * k2[3] + s4 * k2[4] + s5 * k2[5] +
+            s6 * k2[6] + s7 * k2[7] + s8 * k2[8] + s9 * k2[9] + s10 * k2[10] + s11 * k2[11]
+          );
+          if (p3 > maxPeak) maxPeak = p3;
         }
       }
     }
@@ -546,12 +641,26 @@ export function measureTruePeakDbtp(buf: StereoBuffer): number {
 }
 
 /**
- * Resample StereoBuffer to target sample rate using cubic Hermite interpolation.
+ * Resample StereoBuffer to target sample rate using anti-aliased cubic Hermite interpolation.
+ * When downsampling (targetRate < buf.sampleRate), applies a 6th-order Butterworth low-pass
+ * anti-aliasing filter (3 cascaded biquad sections at 0.42 * targetRate) prior to decimation
+ * so above-Nyquist energy does not fold back into the audible band.
  */
 export function resampleBuffer(buf: StereoBuffer, targetRate: number): StereoBuffer {
   if (buf.sampleRate === targetRate) return cloneBuffer(buf);
-  const ratio = buf.sampleRate / targetRate;
-  const newLength = Math.max(1, Math.round(buf.left.length / ratio));
+
+  let srcBuf = buf;
+  if (targetRate < buf.sampleRate) {
+    srcBuf = cloneBuffer(buf);
+    const cutoffHz = Math.max(100, Math.min(buf.sampleRate * 0.46, targetRate * 0.42));
+    // 6th-order Butterworth Q values: 0.5176, 0.7071, 1.9319 (-36 dB/oct rolloff, maximally flat passband)
+    applyStereoBiquad(srcBuf, 'lowpass', cutoffHz, 0.51763809, 0);
+    applyStereoBiquad(srcBuf, 'lowpass', cutoffHz, 0.70710678, 0);
+    applyStereoBiquad(srcBuf, 'lowpass', cutoffHz, 1.93185165, 0);
+  }
+
+  const ratio = srcBuf.sampleRate / targetRate;
+  const newLength = Math.max(1, Math.round(srcBuf.left.length / ratio));
   const outL = new Float32Array(newLength);
   const outR = new Float32Array(newLength);
 
@@ -576,8 +685,8 @@ export function resampleBuffer(buf: StereoBuffer, targetRate: number): StereoBuf
     }
   };
 
-  resampleCh(buf.left, outL);
-  resampleCh(buf.right, outR);
+  resampleCh(srcBuf.left, outL);
+  resampleCh(srcBuf.right, outR);
   return {
     left: outL,
     right: outR,

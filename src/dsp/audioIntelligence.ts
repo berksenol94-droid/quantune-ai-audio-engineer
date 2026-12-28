@@ -15,6 +15,8 @@ import type {
 
 export interface AudioIntelligenceInput {
   mono: Float32Array;
+  stereoLeft?: Float32Array;
+  stereoRight?: Float32Array;
   sampleRate: number;
   powerSpec: Float64Array;
   fftSize: number;
@@ -209,24 +211,59 @@ function detectSubgenre(input: AudioIntelligenceInput): {
 }
 
 function measureKickBassClash(input: AudioIntelligenceInput): KickBassClashMetrics {
-  const { mono, sampleRate, bands8, kickBassRatioDb, fastMode } = input;
+  const { mono, stereoLeft, stereoRight, sampleRate, bands8, kickBassRatioDb, fastMode } = input;
   const subEnergyDb = bands8.sub20_60;
   const kickEnergyDb = bands8.bass60_120;
 
+  const hasStereo = Boolean(stereoLeft && stereoRight && stereoLeft.length > 0 && stereoRight.length > 0);
+  const totalLen = hasStereo
+    ? Math.min(stereoLeft!.length, stereoRight!.length)
+    : mono.length;
+
   // Compute temporal envelope overlap between 20-60 Hz (sub bass) and 60-120 Hz (kick body)
-  // Capped to <= 20s window to keep memory & CPU strictly within 8 GB RAM budget
+  // across distributed windows spanning the FULL track (intro/early, mid/drop, late) while keeping RAM bounded
   let temporalOverlapPct = 50;
-  if (!fastMode && mono.length >= 4096) {
-    const maxSamples = Math.min(mono.length, Math.round(sampleRate * 20));
-    const slice = mono.subarray(0, maxSamples);
+  if (!fastMode && totalLen >= 4096) {
+    const winSec = 10;
+    const winSamples = Math.min(totalLen, Math.round(sampleRate * winSec));
     const lp60 = designBiquad('lowpass', sampleRate, 60, 0.7071, 0);
     const lp120 = designBiquad('lowpass', sampleRate, 120, 0.7071, 0);
-    const subSig = applyBiquadCopy(slice, lp60);
-    const low120Sig = applyBiquadCopy(slice, lp120);
+    const envFrameLen = Math.max(256, Math.round(sampleRate * 0.04)); // 40ms envelope frames
 
-    const win = Math.max(256, Math.round(sampleRate * 0.04)); // 40ms envelope frames
-    const frames = Math.floor(maxSamples / win);
-    if (frames >= 8) {
+    // Build up to 3 distributed segment start offsets covering early, middle/drop, and late sections
+    const starts: number[] =
+      totalLen <= Math.round(sampleRate * 22)
+        ? [0]
+        : [
+            Math.round(totalLen * 0.12),
+            Math.round(totalLen * 0.45),
+            Math.max(0, Math.min(totalLen - winSamples, Math.round(totalLen * 0.74))),
+          ];
+
+    let weightedOverlapSum = 0;
+    let totalWeight = 0;
+    const windowScratch = hasStereo ? new Float32Array(starts.length === 1 ? totalLen : winSamples) : null;
+
+    for (const rawStart of starts) {
+      const segStart = Math.max(0, Math.min(totalLen - winSamples, rawStart));
+      const segLen = starts.length === 1 ? totalLen : winSamples;
+      let slice: Float32Array;
+      if (hasStereo && windowScratch) {
+        const lArr = stereoLeft!;
+        const rArr = stereoRight!;
+        for (let i = 0; i < segLen; i++) {
+          windowScratch[i] = 0.5 * (lArr[segStart + i] + rArr[segStart + i]);
+        }
+        slice = windowScratch.subarray(0, segLen);
+      } else {
+        slice = mono.subarray(segStart, segStart + segLen);
+      }
+      const subSig = applyBiquadCopy(slice, lp60);
+      const low120Sig = applyBiquadCopy(slice, lp120);
+
+      const frames = Math.floor(segLen / envFrameLen);
+      if (frames < 8) continue;
+
       const subEnv = new Float64Array(frames);
       const kickEnv = new Float64Array(frames);
       let meanS = 0;
@@ -234,20 +271,23 @@ function measureKickBassClash(input: AudioIntelligenceInput): KickBassClashMetri
       for (let f = 0; f < frames; f++) {
         let sSq = 0;
         let kSq = 0;
-        const base = f * win;
-        for (let i = 0; i < win; i++) {
+        const base = f * envFrameLen;
+        for (let i = 0; i < envFrameLen; i++) {
           const s = subSig[base + i];
           const k = low120Sig[base + i] - s;
           sSq += s * s;
           kSq += k * k;
         }
-        subEnv[f] = Math.sqrt(sSq / win);
-        kickEnv[f] = Math.sqrt(kSq / win);
+        subEnv[f] = Math.sqrt(sSq / envFrameLen);
+        kickEnv[f] = Math.sqrt(kSq / envFrameLen);
         meanS += subEnv[f];
         meanK += kickEnv[f];
       }
       meanS /= frames;
       meanK /= frames;
+
+      const sectionLowEnergy = meanS + meanK;
+      if (sectionLowEnergy < 1e-5) continue; // Skip silent/beatless intros automatically
 
       let num = 0;
       let denS = 0;
@@ -265,8 +305,15 @@ function measureKickBassClash(input: AudioIntelligenceInput): KickBassClashMetri
       }
       const corr = denS > 1e-12 && denK > 1e-12 ? clamp(num / Math.sqrt(denS * denK), -1, 1) : 0;
       const coPeakRatio = simultaneousHigh / frames;
-      // High positive correlation + simultaneous peak hitting means poor sidechain separation (sub + kick colliding)
-      temporalOverlapPct = Math.round(clamp(corr * 62 + coPeakRatio * 90 + 18, 0, 100));
+      const segOverlap = clamp(corr * 62 + coPeakRatio * 90 + 18, 0, 100);
+      // Weight drop/active bass sections quadratically by low-end energy so beatless intros don't dilute drop clash
+      const weight = sectionLowEnergy * sectionLowEnergy;
+      weightedOverlapSum += segOverlap * weight;
+      totalWeight += weight;
+    }
+
+    if (totalWeight > 0) {
+      temporalOverlapPct = Math.round(clamp(weightedOverlapSum / totalWeight, 0, 100));
     }
   } else {
     // Fast proxy from spectral balance

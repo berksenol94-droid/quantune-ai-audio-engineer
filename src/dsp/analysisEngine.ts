@@ -793,10 +793,6 @@ export function analyzeAudioBuffer(
   const halfLowSq = new Float64Array(numHalfHops);
   const halfHighSq = new Float64Array(numHalfHops);
 
-  // Bounded <= 20s mono slice for AudioIntelligence kick-bass temporal envelope overlap
-  const monoHeadLen = Math.min(n, Math.round(buf.sampleRate * 20));
-  const monoHead = new Float32Array(monoHeadLen);
-
   let sumSqL = 0;
   let sumSqR = 0;
   let sumLR = 0;
@@ -819,7 +815,6 @@ export function analyzeAudioBuffer(
     const r = buf.right[i];
     const m = Math.fround(0.5 * (l + r));
     const s = 0.5 * (l - r);
-    if (i < monoHeadLen) monoHead[i] = m;
 
     sumSqL += l * l;
     sumSqR += r * r;
@@ -973,7 +968,7 @@ export function analyzeAudioBuffer(
   const preScanDurationMs = Math.max(1, Math.round(performance.now() - preStart));
 
   // Deep targeted spectral analysis — always use the exact same deterministic 48-frame FFT grid
-  // so Before vs After spectral deltas on full-length tracks never drift from frame-position mismatch
+  // so Before vs After and moduleGuard spectral deltas never drift from frame-position mismatch
   const deepStart = performance.now();
   const fftSize = 4096;
   const maxFrames = 48;
@@ -1185,7 +1180,9 @@ export function analyzeAudioBuffer(
   }
 
   const intelligence = computeAudioIntelligence({
-    mono: monoHead,
+    mono: new Float32Array(0),
+    stereoLeft: buf.left,
+    stereoRight: buf.right,
     sampleRate: buf.sampleRate,
     powerSpec,
     fftSize,
@@ -1256,8 +1253,8 @@ export function analyzeAudioBuffer(
     monoCompatibilityLossDb,
     monoCompatibility,
     lrBalanceDb,
-    lufsStandard: 'ITU-R BS.1770-4 (K-Weighted Gated)',
-    truePeakMethod: '4x Catmull-Rom Oversampled True Peak',
+    lufsStandard: 'ITU-R BS.1770-4 / EBU R128 (3s LRA, -20 LU Gate)',
+    truePeakMethod: 'ITU-R BS.1770-4 48-tap 4x Polyphase FIR',
     integratedLufs,
     truePeakDbtp,
     loudnessRangeLu: lraLu,

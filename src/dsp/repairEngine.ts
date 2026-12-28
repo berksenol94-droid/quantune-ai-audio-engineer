@@ -113,7 +113,7 @@ function applySplitBandDynamicAttenuation(
       bandSq += yL * yL + yR * yR;
     }
     const bandRms = Math.sqrt(bandSq / Math.max(1, 2 * len));
-    effectiveThreshold = clamp(bandRms * dbToLinear(adaptiveHeadroomDb), 0.0025, 0.25);
+    effectiveThreshold = clamp(bandRms * dbToLinear(adaptiveHeadroomDb), 0.0012, 0.25);
   }
 
   const attack = Math.exp(-1 / (buf.sampleRate * 0.004));
@@ -135,7 +135,7 @@ function applySplitBandDynamicAttenuation(
     const det = Math.max(Math.abs(yL), Math.abs(yR));
     env = det > env ? attack * env + (1 - attack) * det : release * env + (1 - release) * det;
     if (env > effectiveThreshold) {
-      const over = clamp((env - effectiveThreshold) / Math.max(0.004, effectiveThreshold * 2.2), 0, 1);
+      const over = clamp((env - effectiveThreshold) / Math.max(0.0025, effectiveThreshold * 1.65), 0, 1);
       const cut = over * maxReduction;
       buf.left[i] = xL - yL * cut;
       buf.right[i] = xR - yR * cut;
@@ -396,12 +396,16 @@ export function runRepairEngine(
     );
   }
 
-  // 6. Resonance Removal (Narrow high-Q spikes only; strictly protects 200-550 Hz musical body!)
+  // 6. Resonance Removal — OPT-IN ONLY (never auto-cut without explicit user approval!)
+  // By policy, detected spectral peaks are auditioned first in Resonance Audition / Dynamic EQ
+  // and only cut automatically if caller explicitly opts in via `approvedAutoResonance` (not default).
   const safeResonances = currentAnalysis.resonances.filter(
     (p) => p.frequencyHz < 200 || p.frequencyHz > 550 || p.excessDb >= 14.5
   );
+  const autoResonanceExplicitlyApproved =
+    disabledModules !== undefined && disabledModules.has('__approve-auto-resonance__');
   const needsResonance = safeResonances.length > 0;
-  if (needsResonance && isEnabled('resonance-removal')) {
+  if (needsResonance && autoResonanceExplicitlyApproved && isEnabled('resonance-removal')) {
     const peaks = safeResonances.slice(0, 3);
     const getPeakParams = (p: { frequencyHz: number; excessDb: number; qFactor: number }) => {
       const inBodyBand = p.frequencyHz >= 200 && p.frequencyHz <= 550;
@@ -420,9 +424,9 @@ export function runRepairEngine(
     runGuarded(
       'resonance-removal',
       'Resonance Removal',
-      `${peaks.length} dar bantlı rezonans tepesi bulundu`,
+      `${peaks.length} dar bantlı rezonans tepesi kullanıcı onayıyla bastırılıyor`,
       desc,
-      '250–500 Hz gövdeyi koruyarak keskin rezonans tepe noktaları bastırıldı',
+      '250–500 Hz gövdeyi koruyarak kullanıcı onaylı rezonans tepe noktaları bastırıldı',
       (draft) => {
         for (const p of peaks) {
           const { cutDb, q } = getPeakParams(p);
@@ -431,7 +435,13 @@ export function runRepairEngine(
       }
     );
   } else {
-    pushBypass('resonance-removal', 'Resonance Removal', 'Rahatsız edici dar bant rezonans tespit edilmedi');
+    pushBypass(
+      'resonance-removal',
+      'Resonance Removal',
+      needsResonance
+        ? `${safeResonances.length} spektral tepe tespit edildi — otomatik kesim kapalı; yalnızca Resonance Audition / Dynamic EQ üzerinden kullanıcı onayıyla uygulanır`
+        : 'Rahatsız edici dar bant rezonans tespit edilmedi'
+    );
   }
 
   // 7. Parametric EQ — Strictly need-driven mud correction (avoids unnecessary 250-500 Hz scooping!)

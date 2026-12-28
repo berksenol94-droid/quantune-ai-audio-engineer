@@ -553,25 +553,36 @@ export function applyMultibandCompressorDsp(
   const dryL = wet < 0.999 ? new Float32Array(buf.left) : null;
   const dryR = wet < 0.999 ? new Float32Array(buf.right) : null;
 
-  const lpLow = designBiquad('lowpass', buf.sampleRate, clamp(params.lowCrossoverHz, 80, 600), 0.7071, 0);
-  const lpHigh = designBiquad('lowpass', buf.sampleRate, clamp(params.highCrossoverHz, 1200, 8000), 0.7071, 0);
+  // Phase-coherent Linkwitz-Riley 4th-order (LR4 = cascaded 2nd-order Butterworth) 3-band crossover
+  const fLow = clamp(params.lowCrossoverHz, 80, 600);
+  const fHigh = clamp(params.highCrossoverHz, 1200, 8000);
+  const lpLow = designBiquad('lowpass', buf.sampleRate, fLow, 0.70710678, 0);
+  const hpLow = designBiquad('highpass', buf.sampleRate, fLow, 0.70710678, 0);
+  const lpHigh = designBiquad('lowpass', buf.sampleRate, fHigh, 0.70710678, 0);
+  const hpHigh = designBiquad('highpass', buf.sampleRate, fHigh, 0.70710678, 0);
 
-  const lowL = applyBiquadCopy(buf.left, lpLow);
-  const lowR = applyBiquadCopy(buf.right, lpLow);
-  const belowHighL = applyBiquadCopy(buf.left, lpHigh);
-  const belowHighR = applyBiquadCopy(buf.right, lpHigh);
-
-  const midL = new Float32Array(n);
-  const midR = new Float32Array(n);
-  const highL = new Float32Array(n);
-  const highR = new Float32Array(n);
-
+  // LR4 Low band (double LP at fLow) + matching all-pass phase shift at fHigh (LR4 LP + LR4 HP sum)
+  const rawLowL = applyBiquadCopy(applyBiquadCopy(buf.left, lpLow), lpLow);
+  const rawLowR = applyBiquadCopy(applyBiquadCopy(buf.right, lpLow), lpLow);
+  const lowLpL = applyBiquadCopy(applyBiquadCopy(rawLowL, lpHigh), lpHigh);
+  const lowHpL = applyBiquadCopy(applyBiquadCopy(rawLowL, hpHigh), hpHigh);
+  const lowLpR = applyBiquadCopy(applyBiquadCopy(rawLowR, lpHigh), lpHigh);
+  const lowHpR = applyBiquadCopy(applyBiquadCopy(rawLowR, hpHigh), hpHigh);
+  const lowL = new Float32Array(n);
+  const lowR = new Float32Array(n);
   for (let i = 0; i < n; i++) {
-    midL[i] = belowHighL[i] - lowL[i];
-    midR[i] = belowHighR[i] - lowR[i];
-    highL[i] = buf.left[i] - belowHighL[i];
-    highR[i] = buf.right[i] - belowHighR[i];
+    lowL[i] = lowLpL[i] + lowHpL[i];
+    lowR[i] = lowLpR[i] + lowHpR[i];
   }
+
+  // LR4 Above-Low band (double HP at fLow), split by LR4 at fHigh into Mid & High
+  const aboveLowL = applyBiquadCopy(applyBiquadCopy(buf.left, hpLow), hpLow);
+  const aboveLowR = applyBiquadCopy(applyBiquadCopy(buf.right, hpLow), hpLow);
+
+  const midL = applyBiquadCopy(applyBiquadCopy(aboveLowL, lpHigh), lpHigh);
+  const midR = applyBiquadCopy(applyBiquadCopy(aboveLowR, lpHigh), lpHigh);
+  const highL = applyBiquadCopy(applyBiquadCopy(aboveLowL, hpHigh), hpHigh);
+  const highR = applyBiquadCopy(applyBiquadCopy(aboveLowR, hpHigh), hpHigh);
 
   const makeup = params.makeupDb ?? 0;
   const grL = compressStereoBand(lowL, lowR, buf.sampleRate, params.lowThresholdDb, params.ratio, 26, 140, makeup);

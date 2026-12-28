@@ -4,6 +4,7 @@ import {
   cloneBuffer,
   dbToLinear,
   designBiquad,
+  evaluateSampleTruePeak4x,
   linearToDb,
   measureLufsAndLra,
   measureTruePeakDbtp,
@@ -37,33 +38,61 @@ export { MASTERING_QUALITY_POLICY };
 export const MASTERING_PROFILES: Record<GenreId, MasteringProfile> = UNIFIED_MASTERING_PROFILES;
 
 /**
- * Lookahead Brickwall True-Peak Limiter with smooth gain envelope & iterative 4x oversampled
- * True Peak verification guaranteeing ceiling <= -1.2 dBTP (or configured ceilingDbtp).
+ * Lookahead Brickwall True-Peak Limiter with O(n) exact per-sample sliding-window maximum
+ * (zero skipped transients) and localized 4x BS.1770-4 True Peak envelope attenuation
+ * (never scales down the entire track for a single inter-sample peak).
  */
 export function applyTruePeakLimiter(
   buf: StereoBuffer,
   ceilingDbtp = -1.2
 ): { maxGainReductionDb: number } {
-  const ceilingLin = dbToLinear(ceilingDbtp - 0.18);
+  const ceilingLin = dbToLinear(ceilingDbtp - 0.14);
   const lookahead = Math.max(20, Math.round(buf.sampleRate * 0.003));
   const releaseCoeff = Math.exp(-1 / (buf.sampleRate * 0.085));
   const n = buf.left.length;
+  if (n === 0) return { maxGainReductionDb: 0 };
 
   let gain = 1.0;
   let minGain = 1.0;
 
-  // Compute lookahead window peak inline before mutating index i (j >= i is unmodified) — zero peakEnv allocation
+  // O(n) exact sliding-window maximum over [i, min(n-1, i+lookahead)] using a circular monotonic deque.
+  // Inspects EVERY sample (j += 1) without allocating a full-track peak array (~2 KB total).
+  const dequeCap = lookahead + 4;
+  const dqIdx = new Int32Array(dequeCap);
+  const dqVal = new Float32Array(dequeCap);
+  let head = 0;
+  let tail = 0;
+  let pushedEnd = -1;
+
+  const pushSample = (idx: number) => {
+    const p = Math.max(Math.abs(buf.left[idx]), Math.abs(buf.right[idx]));
+    while (tail !== head) {
+      const prevPos = (tail - 1 + dequeCap) % dequeCap;
+      if (dqVal[prevPos] <= p) {
+        tail = prevPos;
+      } else {
+        break;
+      }
+    }
+    dqIdx[tail] = idx;
+    dqVal[tail] = p;
+    tail = (tail + 1) % dequeCap;
+  };
+
   for (let i = 0; i < n; i++) {
-    let maxWin = Math.max(Math.abs(buf.left[i]), Math.abs(buf.right[i]));
-    const end = Math.min(n - 1, i + lookahead);
-    for (let j = i + 1; j <= end; j += 4) {
-      const p = Math.max(Math.abs(buf.left[j]), Math.abs(buf.right[j]));
-      if (p > maxWin) maxWin = p;
+    const winEnd = Math.min(n - 1, i + lookahead);
+    while (pushedEnd < winEnd) {
+      pushedEnd++;
+      pushSample(pushedEnd);
+    }
+    while (head !== tail && dqIdx[head] < i) {
+      head = (head + 1) % dequeCap;
     }
 
+    const maxWin = head !== tail ? dqVal[head] : Math.max(Math.abs(buf.left[i]), Math.abs(buf.right[i]));
     const targetGain = maxWin > ceilingLin ? ceilingLin / maxWin : 1.0;
     if (targetGain < gain) {
-      gain = gain * 0.35 + targetGain * 0.65;
+      gain = gain * 0.3 + targetGain * 0.7;
     } else {
       gain = releaseCoeff * gain + (1 - releaseCoeff) * targetGain;
     }
@@ -72,25 +101,65 @@ export function applyTruePeakLimiter(
     buf.right[i] *= gain;
   }
 
-  // Final sample-peak ceiling guard
-  const hardCeiling = dbToLinear(ceilingDbtp - 0.12);
+  // Localized 4x BS.1770-4 True Peak guard: applies smooth local gain dip ONLY around samples
+  // where 4x oversampled True Peak exceeds ceilingDbtp — preserves full-track integrated LUFS!
+  const tpCeilingLin = dbToLinear(ceilingDbtp - 0.06);
+  const localHalfWin = Math.max(24, Math.round(buf.sampleRate * 0.002));
+  const localRelCoeff = Math.exp(-1 / (buf.sampleRate * 0.025));
+
+  for (let pass = 0; pass < 3; pass++) {
+    let anyExceeded = false;
+    let locGain = 1.0;
+
+    for (let i = 0; i < n; i++) {
+      const rawPeak = Math.max(Math.abs(buf.left[i]), Math.abs(buf.right[i]));
+      let localTp = rawPeak;
+      // Only run 12-tap FIR evaluation when sample neighborhood is close to ceiling
+      if (rawPeak > tpCeilingLin * 0.7) {
+        localTp = Math.max(
+          evaluateSampleTruePeak4x(buf.left, i),
+          evaluateSampleTruePeak4x(buf.right, i)
+        );
+      }
+
+      if (localTp > tpCeilingLin) {
+        anyExceeded = true;
+        const neededGain = (tpCeilingLin / localTp) * 0.992;
+        if (neededGain < locGain) {
+          // Smooth pre-dip over short lookback window so no click is introduced
+          const backStart = Math.max(0, i - localHalfWin);
+          const span = Math.max(1, i - backStart);
+          for (let b = backStart; b < i; b++) {
+            const alpha = (b - backStart + 1) / span;
+            const rampGain = 1 - alpha * (1 - neededGain);
+            buf.left[b] *= rampGain;
+            buf.right[b] *= rampGain;
+          }
+          locGain = neededGain;
+        }
+      } else if (locGain < 0.9999) {
+        locGain = localRelCoeff * locGain + (1 - localRelCoeff) * 1.0;
+        if (locGain > 0.9999) locGain = 1.0;
+      }
+
+      if (locGain < 1.0) {
+        if (locGain < minGain) minGain = locGain;
+        buf.left[i] *= locGain;
+        buf.right[i] *= locGain;
+      }
+    }
+
+    if (!anyExceeded) break;
+  }
+
+  // Final safety clamp strictly at ceiling margin (protects edge samples 0..4 and n-6..n-1)
+  const hardCeiling = dbToLinear(ceilingDbtp - 0.08);
   for (let i = 0; i < n; i++) {
     if (Math.abs(buf.left[i]) > hardCeiling) {
       buf.left[i] = Math.sign(buf.left[i]) * hardCeiling;
     }
     if (Math.abs(buf.right[i]) > hardCeiling) {
       buf.right[i] = Math.sign(buf.right[i]) * hardCeiling;
-    }
-  }
-
-  // Iterative 4x Catmull-Rom oversampled True Peak verification pass (guarantees <= ceilingDbtp with margin)
-  for (let pass = 0; pass < 3; pass++) {
-    const verifiedTp = measureTruePeakDbtp(buf);
-    if (verifiedTp <= ceilingDbtp - 0.04) break;
-    const trim = dbToLinear(ceilingDbtp - 0.08 - verifiedTp);
-    for (let i = 0; i < n; i++) {
-      buf.left[i] *= trim;
-      buf.right[i] *= trim;
     }
   }
 
@@ -204,46 +273,73 @@ export function runMasteringEngine(
     return res.accepted;
   };
 
-  // 1. Need-Driven Genre-Adaptive Tonal Balance EQ (ZERO fixed/blind cuts or boosts!)
+  // 1. Need-Driven Genre-Adaptive Tonal Balance EQ — honors Decision Engine dspOverrides + uncertainPenalty!
   const b8 = currentAnalysis.bands8;
-  // Sub vs Kick balance check (20-60 Hz vs 60-120 Hz) using genre's adaptive tolerance
-  const subDeficit = b8.bass60_120 - b8.sub20_60;
-  const subGain =
-    subDeficit > tuning.subDeficitTriggerDb
-      ? Number(clamp((subDeficit - (tuning.subDeficitTriggerDb - 0.5)) * 0.22 * adapt, 0, tuning.maxSubCorrectionDb).toFixed(2))
-      : subDeficit < tuning.subExcessTriggerDb
-        ? Number(clamp((subDeficit - (tuning.subExcessTriggerDb + 0.5)) * 0.2 * adapt, -tuning.maxSubCorrectionDb, 0).toFixed(2))
-        : 0;
-
-  // Kick punch support ONLY when 60-120 Hz is genuinely recessed under 120-250 Hz upper-bass
-  const kickRecess = b8.upperBass120_250 - b8.bass60_120;
-  const kickGain =
-    kickRecess > tuning.kickPunchTriggerDb
-      ? Number(clamp((kickRecess - (tuning.kickPunchTriggerDb - 0.4)) * 0.16 * adapt, 0, tuning.maxKickCorrectionDb).toFixed(2))
-      : 0;
-
-  // 250-500 Hz warmth protection: ONLY trim if genuine mud STILL exceeds genre's adaptive mud threshold
-  const lowMidExcess = b8.lowMid250_500 - b8.mid500_2k;
-  const lowMidGain =
-    lowMidExcess > tuning.lowMidMudTriggerDb
-      ? Number((-clamp((lowMidExcess - (tuning.lowMidMudTriggerDb - 0.4)) * 0.2 * adapt, 0.2, tuning.maxLowMidCutDb)).toFixed(2))
-      : 0;
-
-  // 2-6 kHz & 6-20 kHz vocal naturalness protection:
-  // Only add gentle air/presence if upper bands are genuinely dull AND vocals aren't already bright/harsh!
-  const upperDull = b8.mid500_2k - b8.upperMid2k_6k;
-  const highDull = b8.mid500_2k - b8.presence6k_12k;
+  const planTonal = options.decisionPlan?.dspOverrides.tonalEq;
   const vocalHarshRisk =
     currentAnalysis.vocalDetected && currentAnalysis.vocalHarshnessIndexDb > tuning.vocalHarshGuardDb;
 
-  const presGain =
-    !vocalHarshRisk && upperDull > tuning.upperDullTriggerDb
-      ? Number(clamp((upperDull - (tuning.upperDullTriggerDb - 0.5)) * 0.14 * adapt, 0, tuning.maxPresenceCorrectionDb).toFixed(2))
-      : 0;
-  const airGain =
-    !vocalHarshRisk && highDull > tuning.airDullTriggerDb
-      ? Number(clamp((highDull - (tuning.airDullTriggerDb - 0.5)) * 0.14 * adapt, 0, tuning.maxAirCorrectionDb).toFixed(2))
-      : 0;
+  let subGain = 0;
+  let kickGain = 0;
+  let lowMidGain = 0;
+  let presGain = 0;
+  let airGain = 0;
+
+  // Measure cumulative normalized 250-500 Hz reduction already applied by Repair + Mixing so Mastering never double-cuts warmth
+  const priorLowMidDropDb = Math.max(
+    0,
+    (sourceBaseline.bands8.lowMid250_500 - currentAnalysis.bands8.lowMid250_500) -
+      (sourceBaseline.integratedLufs - currentAnalysis.integratedLufs)
+  );
+  const remainingLowMidCutBudgetDb = Math.max(0, 1.05 - priorLowMidDropDb);
+
+  if (planTonal) {
+    // Consume Decision Engine's pre-computed tonalEq (which already applies uncertainPenalty = 0.78 when uncertain dimensions exist)
+    if (planTonal.enabled) {
+      subGain = Number(clamp(planTonal.subGainDb, -tuning.maxSubCorrectionDb, tuning.maxSubCorrectionDb).toFixed(2));
+      kickGain = Number(clamp(planTonal.kickGainDb, -tuning.maxKickCorrectionDb, tuning.maxKickCorrectionDb).toFixed(2));
+      const allowedLowMidCut = Math.min(tuning.maxLowMidCutDb, remainingLowMidCutBudgetDb);
+      lowMidGain = Number(clamp(planTonal.lowMidGainDb, -allowedLowMidCut, 0).toFixed(2));
+      presGain = !vocalHarshRisk
+        ? Number(clamp(planTonal.presenceGainDb, 0, tuning.maxPresenceCorrectionDb).toFixed(2))
+        : 0;
+      airGain = !vocalHarshRisk
+        ? Number(clamp(planTonal.airGainDb, 0, tuning.maxAirCorrectionDb).toFixed(2))
+        : 0;
+    }
+  } else {
+    // Fallback when runMasteringEngine is invoked standalone without a decisionPlan
+    const subDeficit = b8.bass60_120 - b8.sub20_60;
+    subGain =
+      subDeficit > tuning.subDeficitTriggerDb
+        ? Number(clamp((subDeficit - (tuning.subDeficitTriggerDb - 0.5)) * 0.22 * adapt, 0, tuning.maxSubCorrectionDb).toFixed(2))
+        : subDeficit < tuning.subExcessTriggerDb
+          ? Number(clamp((subDeficit - (tuning.subExcessTriggerDb + 0.5)) * 0.2 * adapt, -tuning.maxSubCorrectionDb, 0).toFixed(2))
+          : 0;
+
+    const kickRecess = b8.upperBass120_250 - b8.bass60_120;
+    kickGain =
+      kickRecess > tuning.kickPunchTriggerDb
+        ? Number(clamp((kickRecess - (tuning.kickPunchTriggerDb - 0.4)) * 0.16 * adapt, 0, tuning.maxKickCorrectionDb).toFixed(2))
+        : 0;
+
+    const lowMidExcess = b8.lowMid250_500 - b8.mid500_2k;
+    lowMidGain =
+      lowMidExcess > tuning.lowMidMudTriggerDb
+        ? Number((-clamp((lowMidExcess - (tuning.lowMidMudTriggerDb - 0.4)) * 0.2 * adapt, 0.2, tuning.maxLowMidCutDb)).toFixed(2))
+        : 0;
+
+    const upperDull = b8.mid500_2k - b8.upperMid2k_6k;
+    const highDull = b8.mid500_2k - b8.presence6k_12k;
+    presGain =
+      !vocalHarshRisk && upperDull > tuning.upperDullTriggerDb
+        ? Number(clamp((upperDull - (tuning.upperDullTriggerDb - 0.5)) * 0.14 * adapt, 0, tuning.maxPresenceCorrectionDb).toFixed(2))
+        : 0;
+    airGain =
+      !vocalHarshRisk && highDull > tuning.airDullTriggerDb
+        ? Number(clamp((highDull - (tuning.airDullTriggerDb - 0.5)) * 0.14 * adapt, 0, tuning.maxAirCorrectionDb).toFixed(2))
+        : 0;
+  }
 
   const eqNeeded =
     Math.abs(subGain) >= 0.2 ||
@@ -458,16 +554,17 @@ export function runMasteringEngine(
   const userControls = options.userControls;
   const userMasteringBypassed = Boolean(userControls?.bypass);
   const userLimiterBypassed = Boolean(userControls && (userControls.bypass || userControls.limiter.bypass));
+  const planLimiter = options.decisionPlan?.dspOverrides.limiter;
   const effectiveCeilingDbtp =
     userControls && !userControls.bypass && !userControls.limiter.bypass
       ? clamp(userControls.limiter.ceilingDbtp, -3.0, -0.3)
-      : MASTERING_QUALITY_POLICY.ceilingDbtp;
+      : clamp(planLimiter?.ceilingDbtp ?? MASTERING_QUALITY_POLICY.ceilingDbtp, -3.0, -0.3);
 
-  // 5 & 6. Source-Adaptive Loudness Optimization (~-14 LUFS) + 4x Oversampled True Peak Limiter
+  // 5 & 6. Source-Adaptive Loudness Optimization (~-14 LUFS) + Oversampled True Peak Limiter
   const preLufs = measureLufsAndLra(currentBuf).integratedLufs;
   const prePeak = measureTruePeakDbtp(currentBuf);
 
-  let adaptiveTargetLufs = profile.targetLufs;
+  let adaptiveTargetLufs = planLimiter ? planLimiter.targetLufs : profile.targetLufs;
   if (currentAnalysis.dynamicRangeDr >= 11.5) {
     adaptiveTargetLufs = Math.min(adaptiveTargetLufs, -14.0);
   }
@@ -480,8 +577,9 @@ export function runMasteringEngine(
   const rawNeededGainDb = adaptiveTargetLufs - preLufs;
   const availableCleanHeadroomDb = effectiveCeilingDbtp - prePeak;
 
+  const planMaxGrDb = planLimiter?.maxGrDb ?? MASTERING_QUALITY_POLICY.maxLimiterGainReductionDb;
   const maxAllowedLimiterGrDb = clamp(
-    MASTERING_QUALITY_POLICY.maxLimiterGainReductionDb + 0.25 - options.preserveCharacterWeight * 0.55,
+    Math.min(planMaxGrDb, MASTERING_QUALITY_POLICY.maxLimiterGainReductionDb + 0.25 - options.preserveCharacterWeight * 0.55),
     0.55,
     MASTERING_QUALITY_POLICY.maxLimiterGainReductionDb
   );

@@ -206,34 +206,119 @@ export function runMixingEngine(
     afterMetrics: snap0,
   });
 
-  // 2. Kick & Bass Balance (Driven by Decision Plan clash score & Sub/Kick ratio)
+  // 2. Kick & Bass Dynamic Sidechain Ducking + Balance (Real Envelope-Follower Kick -> Sub Ducking!)
   const planKb = decisionPlan?.dspOverrides.kickBassBalance;
+  const clashScore = currentAnalysis.intelligence?.kickBassClash.clashScore ?? 0;
   const kickBassImbalance = planKb ? planKb.enabled : Math.abs(currentAnalysis.kickBassRatioDb) > 4.5;
   if (kickBassImbalance) {
     const subAdj = planKb ? planKb.subAdjDb : clamp(-currentAnalysis.kickBassRatioDb * 0.16, -1.0, 1.0);
     const kickFocusHz = planKb?.kickFocusHz ?? 88;
     const kickAdj = planKb?.kickAdjDb ?? 0;
-    const paramDesc = [
-      Math.abs(subAdj) >= 0.2 ? `55 Hz ${subAdj >= 0 ? '+' : ''}${subAdj.toFixed(2)} dB (Q=1.3)` : null,
-      Math.abs(kickAdj) >= 0.2 ? `${kickFocusHz} Hz ${kickAdj >= 0 ? '+' : ''}${kickAdj.toFixed(2)} dB (Q=1.6)` : null,
-    ]
-      .filter(Boolean)
-      .join(' · ');
+    const maxDuckDb = clamp(1.2 + Math.max(0, clashScore - 50) * 0.035, 1.2, 2.8);
+    let measuredMaxDuckDb = 0;
+
     runGuarded(
       'kick-bass-balance',
-      'Kick & Bass Balance / Sidechain',
-      planKb?.reason ?? `Sub (20–60 Hz) ve Kick (60–120 Hz) arasında ${currentAnalysis.kickBassRatioDb.toFixed(1)} dB dengesizlik mevcut`,
-      paramDesc || '55 Hz Kontrollü Denge',
-      'Kick ve sub bas ilişkisi orijinal ağırlığı koruyarak dengelendi',
+      'Kick & Bass Dynamic Sidechain',
+      planKb?.reason ?? `Sub (20–60 Hz) ve Kick (60–120 Hz) arasında ${currentAnalysis.kickBassRatioDb.toFixed(1)} dB dengesizlik / çakışma mevcut`,
+      `Dinamik Kick→Sub Ducking (maks -${maxDuckDb.toFixed(1)} dB, 4 ms / 85 ms)`,
+      'Kick vuruş anlarında yalnızca 20–65 Hz sub-bas dinamik olarak açılarak groove ve ağırlık korundu',
       (draft) => {
-        if (Math.abs(subAdj) >= 0.2) applyStereoBiquad(draft, 'peaking', 55, 1.3, subAdj);
-        if (Math.abs(kickAdj) >= 0.2) applyStereoBiquad(draft, 'peaking', kickFocusHz, 1.6, kickAdj);
+        const sr = draft.sampleRate;
+        const len = draft.left.length;
+        // Detector bandpass centered around kick fundamental (60-130 Hz)
+        const kickBp = designBiquad('bandpass', sr, kickFocusHz, 1.2, 0);
+        // LR4 crossover at 65 Hz to isolate sub-bass (20-65 Hz) cleanly in phase with >65 Hz body
+        const lpSub = designBiquad('lowpass', sr, 65, 0.70710678, 0);
+        const hpRest = designBiquad('highpass', sr, 65, 0.70710678, 0);
+
+        // Pass 1: estimate detector RMS for level-adaptive kick trigger threshold (works on -20 to -8 LUFS)
+        let bx1 = 0, bx2 = 0, by1 = 0, by2 = 0;
+        let detSumSq = 0;
+        for (let i = 0; i < len; i++) {
+          const monoIn = 0.5 * (draft.left[i] + draft.right[i]);
+          const kb = kickBp.b0 * monoIn + kickBp.b1 * bx1 + kickBp.b2 * bx2 - kickBp.a1 * by1 - kickBp.a2 * by2;
+          bx2 = bx1; bx1 = monoIn; by2 = by1; by1 = kb;
+          detSumSq += kb * kb;
+        }
+        const detRmsDb = linearToDb(Math.sqrt(detSumSq / Math.max(1, len)));
+        const duckThresholdDb = detRmsDb + 2.2;
+
+        // Pass 2: real envelope-follower dynamic sub-bass ducking
+        bx1 = bx2 = by1 = by2 = 0;
+        // LR4 LP (2 cascaded biquads per channel) & LR4 HP (2 cascaded biquads per channel)
+        let l1x1L = 0, l1x2L = 0, l1y1L = 0, l1y2L = 0, l2x1L = 0, l2x2L = 0, l2y1L = 0, l2y2L = 0;
+        let l1x1R = 0, l1x2R = 0, l1y1R = 0, l1y2R = 0, l2x1R = 0, l2x2R = 0, l2y1R = 0, l2y2R = 0;
+        let h1x1L = 0, h1x2L = 0, h1y1L = 0, h1y2L = 0, h2x1L = 0, h2x2L = 0, h2y1L = 0, h2y2L = 0;
+        let h1x1R = 0, h1x2R = 0, h1y1R = 0, h1y2R = 0, h2x1R = 0, h2x2R = 0, h2y1R = 0, h2y2R = 0;
+
+        const atkCoeff = Math.exp(-1 / (sr * 0.004));
+        const relCoeff = Math.exp(-1 / (sr * 0.085));
+        let kickEnv = 0;
+        let minDuckGain = 1.0;
+
+        for (let i = 0; i < len; i++) {
+          const xL = draft.left[i];
+          const xR = draft.right[i];
+          const monoIn = 0.5 * (xL + xR);
+
+          // Kick detector envelope
+          const kb = kickBp.b0 * monoIn + kickBp.b1 * bx1 + kickBp.b2 * bx2 - kickBp.a1 * by1 - kickBp.a2 * by2;
+          bx2 = bx1; bx1 = monoIn; by2 = by1; by1 = kb;
+          const absKb = Math.abs(kb);
+          kickEnv = absKb > kickEnv ? atkCoeff * kickEnv + (1 - atkCoeff) * absKb : relCoeff * kickEnv + (1 - relCoeff) * absKb;
+          const envDb = linearToDb(kickEnv);
+
+          const overDb = Math.max(0, envDb - duckThresholdDb);
+          const duckDb = Math.min(maxDuckDb, overDb * 0.45);
+          const subGain = duckDb > 0.02 ? dbToLinear(-duckDb) : 1.0;
+          if (subGain < minDuckGain) minDuckGain = subGain;
+
+          // LR4 65 Hz Low-Pass (Sub band)
+          const lp1L = lpSub.b0 * xL + lpSub.b1 * l1x1L + lpSub.b2 * l1x2L - lpSub.a1 * l1y1L - lpSub.a2 * l1y2L;
+          l1x2L = l1x1L; l1x1L = xL; l1y2L = l1y1L; l1y1L = lp1L;
+          const subL = lpSub.b0 * lp1L + lpSub.b1 * l2x1L + lpSub.b2 * l2x2L - lpSub.a1 * l2y1L - lpSub.a2 * l2y2L;
+          l2x2L = l2x1L; l2x1L = lp1L; l2y2L = l2y1L; l2y1L = subL;
+
+          const lp1R = lpSub.b0 * xR + lpSub.b1 * l1x1R + lpSub.b2 * l1x2R - lpSub.a1 * l1y1R - lpSub.a2 * l1y2R;
+          l1x2R = l1x1R; l1x1R = xR; l1y2R = l1y1R; l1y1R = lp1R;
+          const subR = lpSub.b0 * lp1R + lpSub.b1 * l2x1R + lpSub.b2 * l2x2R - lpSub.a1 * l2y1R - lpSub.a2 * l2y2R;
+          l2x2R = l2x1R; l2x1R = lp1R; l2y2R = l2y1R; l2y1R = subR;
+
+          // LR4 65 Hz High-Pass (Rest of spectrum — sums in-phase to 0 dB with LR4 LP!)
+          const hp1L = hpRest.b0 * xL + hpRest.b1 * h1x1L + hpRest.b2 * h1x2L - hpRest.a1 * h1y1L - hpRest.a2 * h1y2L;
+          h1x2L = h1x1L; h1x1L = xL; h1y2L = h1y1L; h1y1L = hp1L;
+          const restL = hpRest.b0 * hp1L + hpRest.b1 * h2x1L + hpRest.b2 * h2x2L - hpRest.a1 * h2y1L - hpRest.a2 * h2y2L;
+          h2x2L = h2x1L; h2x1L = hp1L; h2y2L = h2y1L; h2y1L = restL;
+
+          const hp1R = hpRest.b0 * xR + hpRest.b1 * h1x1R + hpRest.b2 * h1x2R - hpRest.a1 * h1y1R - hpRest.a2 * h1y2R;
+          h1x2R = h1x1R; h1x1R = xR; h1y2R = h1y1R; h1y1R = hp1R;
+          const restR = hpRest.b0 * hp1R + hpRest.b1 * h2x1R + hpRest.b2 * h2x2R - hpRest.a1 * h2y1R - hpRest.a2 * h2y2R;
+          h2x2R = h2x1R; h2x1R = hp1R; h2y2R = h2y1R; h2y1R = restR;
+
+          draft.left[i] = subL * subGain + restL;
+          draft.right[i] = subR * subGain + restR;
+        }
+
+        measuredMaxDuckDb = Number(Math.abs(linearToDb(minDuckGain)).toFixed(2));
+        // Optional subtle static tonal support when large sub/kick ratio imbalance remains
+        if (Math.abs(subAdj) >= 0.25) applyStereoBiquad(draft, 'peaking', 55, 1.3, subAdj * 0.7);
+        if (Math.abs(kickAdj) >= 0.25) applyStereoBiquad(draft, 'peaking', kickFocusHz, 1.6, kickAdj * 0.7);
       }
     );
+    const lastMod = modules[modules.length - 1];
+    if (lastMod && lastMod.id === 'kick-bass-balance' && lastMod.active) {
+      lastMod.parameters = [
+        `Envelope Sidechain ${kickFocusHz} Hz→Sub (-${measuredMaxDuckDb.toFixed(1)} dB GR)`,
+        Math.abs(subAdj) >= 0.25 ? `55 Hz ${subAdj >= 0 ? '+' : ''}${(subAdj * 0.7).toFixed(2)} dB` : null,
+      ]
+        .filter(Boolean)
+        .join(' · ');
+    }
   } else {
     pushBypass(
       'kick-bass-balance',
-      'Kick & Bass Balance / Sidechain',
+      'Kick & Bass Dynamic Sidechain',
       planKb?.reason ?? `Kick & Bass dengesi doğal (${currentAnalysis.kickBassRatioDb.toFixed(1)} dB) — bozulmadı`
     );
   }
@@ -312,41 +397,53 @@ export function runMixingEngine(
       'multiband-comp',
       'Multiband Compression',
       planMb?.reason ?? `Aşırı geniş dinamik dalgalanma (DR ${currentAnalysis.dynamicRangeDr.toFixed(1)}) — çok hafif 3 bantlı dengeleme`,
-      `Crossover 200 Hz / 3.4 kHz · Thr ${lowThr}/${midThr}/${highThr} dB · ${lowRat}:1 / ${midRat}:1 / ${highRat}:1`,
-      'Dinamik canlılığı koruyarak parçanın RMS seviyesine uyarlı hafif bant tutarlılığı sağlandı',
+      `LR4 24 dB/oct Crossover 200 Hz / 3.4 kHz · Thr ${lowThr}/${midThr}/${highThr} dB · ${lowRat}:1 / ${midRat}:1 / ${highRat}:1`,
+      'Faz-uyumlu LR4 geçişiyle dinamik canlılığı koruyan hafif 3 bantlı dengeleme sağlandı',
       (draft) => {
-        const lpLow = designBiquad('lowpass', draft.sampleRate, 200, 0.7071, 0);
-        const lpMid = designBiquad('lowpass', draft.sampleRate, 3400, 0.7071, 0);
+        // Phase-coherent Linkwitz-Riley 4th-order (LR4 = cascaded 2nd-order Butterworth LP/HP) 3-band crossover
         const sr = draft.sampleRate;
+        const lp200 = designBiquad('lowpass', sr, 200, 0.70710678, 0);
+        const hp200 = designBiquad('highpass', sr, 200, 0.70710678, 0);
+        const lp3400 = designBiquad('lowpass', sr, 3400, 0.70710678, 0);
+        const hp3400 = designBiquad('highpass', sr, 3400, 0.70710678, 0);
 
         const atkL = Math.exp(-1 / (sr * 0.028)), relL = Math.exp(-1 / (sr * 0.14));
         const atkM = Math.exp(-1 / (sr * 0.02)), relM = Math.exp(-1 / (sr * 0.12));
         const atkH = Math.exp(-1 / (sr * 0.012)), relH = Math.exp(-1 / (sr * 0.09));
         let envL = -90, envM = -90, envH = -90;
 
-        let lx1L = 0, lx2L = 0, ly1L = 0, ly2L = 0;
-        let lx1R = 0, lx2R = 0, ly1R = 0, ly2R = 0;
-        let mx1L = 0, mx2L = 0, my1L = 0, my2L = 0;
-        let mx1R = 0, mx2R = 0, my1R = 0, my2R = 0;
+        // Filter state arrays: [x1, x2, y1, y2] per stage (L/R)
+        const mk = () => new Float64Array(4);
+        const bq = (c: typeof lp200, s: Float64Array, x: number) => {
+          const y = c.b0 * x + c.b1 * s[0] + c.b2 * s[1] - c.a1 * s[2] - c.a2 * s[3];
+          s[1] = s[0]; s[0] = x; s[3] = s[2]; s[2] = y;
+          return y;
+        };
+
+        const lp1L = mk(), lp2L = mk(), lp1R = mk(), lp2R = mk();
+        const hp1L = mk(), hp2L = mk(), hp1R = mk(), hp2R = mk();
+        const ml1L = mk(), ml2L = mk(), ml1R = mk(), ml2R = mk();
+        const mh1L = mk(), mh2L = mk(), mh1R = mk(), mh2R = mk();
+        // Match high-crossover phase shift onto Low band via parallel LR4 LP+HP allpass sum at 3400 Hz
+        const la1L = mk(), la2L = mk(), la1R = mk(), la2R = mk();
+        const lb1L = mk(), lb2L = mk(), lb1R = mk(), lb2R = mk();
 
         for (let i = 0; i < draft.left.length; i++) {
           const xL = draft.left[i];
           const xR = draft.right[i];
 
-          const lowL = Math.fround(lpLow.b0 * xL + lpLow.b1 * lx1L + lpLow.b2 * lx2L - lpLow.a1 * ly1L - lpLow.a2 * ly2L);
-          lx2L = lx1L; lx1L = xL; ly2L = ly1L; ly1L = lowL;
-          const lowR = Math.fround(lpLow.b0 * xR + lpLow.b1 * lx1R + lpLow.b2 * lx2R - lpLow.a1 * ly1R - lpLow.a2 * ly2R);
-          lx2R = lx1R; lx1R = xR; ly2R = ly1R; ly1R = lowR;
+          const rawLowL = bq(lp200, lp2L, bq(lp200, lp1L, xL));
+          const rawLowR = bq(lp200, lp2R, bq(lp200, lp1R, xR));
+          const lowL = bq(lp3400, la2L, bq(lp3400, la1L, rawLowL)) + bq(hp3400, lb2L, bq(hp3400, lb1L, rawLowL));
+          const lowR = bq(lp3400, la2R, bq(lp3400, la1R, rawLowR)) + bq(hp3400, lb2R, bq(hp3400, lb1R, rawLowR));
 
-          const bhL = Math.fround(lpMid.b0 * xL + lpMid.b1 * mx1L + lpMid.b2 * mx2L - lpMid.a1 * my1L - lpMid.a2 * my2L);
-          mx2L = mx1L; mx1L = xL; my2L = my1L; my1L = bhL;
-          const bhR = Math.fround(lpMid.b0 * xR + lpMid.b1 * mx1R + lpMid.b2 * mx2R - lpMid.a1 * my1R - lpMid.a2 * my2R);
-          mx2R = mx1R; mx1R = xR; my2R = my1R; my1R = bhR;
+          const aboveLowL = bq(hp200, hp2L, bq(hp200, hp1L, xL));
+          const aboveLowR = bq(hp200, hp2R, bq(hp200, hp1R, xR));
 
-          const midL = Math.fround(bhL - lowL);
-          const midR = Math.fround(bhR - lowR);
-          const highL = Math.fround(xL - bhL);
-          const highR = Math.fround(xR - bhR);
+          const midL = bq(lp3400, ml2L, bq(lp3400, ml1L, aboveLowL));
+          const midR = bq(lp3400, ml2R, bq(lp3400, ml1R, aboveLowR));
+          const highL = bq(hp3400, mh2L, bq(hp3400, mh1L, aboveLowL));
+          const highR = bq(hp3400, mh2R, bq(hp3400, mh1R, aboveLowR));
 
           const inL = linearToDb(Math.max(Math.abs(lowL), Math.abs(lowR)));
           envL = inL > envL ? atkL * envL + (1 - atkL) * inL : relL * envL + (1 - relL) * inL;

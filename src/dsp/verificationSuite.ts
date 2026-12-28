@@ -99,20 +99,25 @@ export function runLiveVerificationSuite(): VerificationSuiteItem[] {
     });
   }
 
-  // 3. Clipping + Resonance Detection & Repair
+  // 3. Clipping Repair + Safe Opt-In Resonance Policy
   {
     const t0 = performance.now();
     const clippedDemo = synthesizeDemoTrack('deep-house-clipped', 2.5, 44100);
     const before = analyzeAudioBuffer(clippedDemo, { fastMode: true });
     const repaired = runRepairEngine(clippedDemo, before, undefined, true);
     const afterRepair = analyzeAudioBuffer(repaired.buffer, { fastMode: true });
-    const ok = before.clippedSamples > 50 && afterRepair.clippedSamples < before.clippedSamples && repaired.activeCount >= 2;
+    const resMod = repaired.modules.find((m) => m.id === 'resonance-removal');
+    const ok =
+      before.clippedSamples > 50 &&
+      afterRepair.clippedSamples < before.clippedSamples &&
+      repaired.activeCount >= 1 &&
+      resMod?.active === false;
     items.push({
       id: 'ver-repair',
       module: 'Repair Engine',
-      capability: 'De-Clip + Rezonans + Alt Frekans Faz Koruması',
+      capability: 'De-Clip + Güvenli Onaylı Rezonans Politikası + Faz Koruması',
       status: ok ? 'DOĞRULANDI' : 'ÇALIŞIYOR',
-      measuredProof: `Clip: ${before.clippedSamples} → ${afterRepair.clippedSamples} · ${repaired.activeCount} aktif modül`,
+      measuredProof: `Clip: ${before.clippedSamples} → ${afterRepair.clippedSamples} · Rezonans oto-kesim kapalı · ${repaired.activeCount} aktif modül`,
       durationMs: Math.max(1, Math.round(performance.now() - t0)),
     });
   }

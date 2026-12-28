@@ -500,12 +500,20 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             >
               <Volume2 className="w-3.5 h-3.5" />
               Eşit Seviye A/B: {loudnessMatched ? 'Açık' : 'Kapalı'}
-              {loudnessMatched && session && (
-                <span className="font-mono-tabular text-[11px] text-[#CBD5E1] ml-1">
-                  ({session.afterAnalysis.integratedLufs - session.beforeAnalysis.integratedLufs >= 0 ? '-' : '+'}
-                  {Math.abs(session.afterAnalysis.integratedLufs - session.beforeAnalysis.integratedLufs).toFixed(1)} dB)
-                </span>
-              )}
+              {loudnessMatched && session && (() => {
+                const diff = session.afterAnalysis.integratedLufs - session.beforeAnalysis.integratedLufs;
+                const label =
+                  Math.abs(diff) < 0.05
+                    ? '0.0 dB'
+                    : diff > 0
+                      ? `B -${diff.toFixed(1)} dB`
+                      : `A -${Math.abs(diff).toFixed(1)} dB`;
+                return (
+                  <span className="font-mono-tabular text-[11px] text-[#CBD5E1] ml-1">
+                    ({label})
+                  </span>
+                );
+              })()}
             </button>
           </div>
         </div>
