@@ -72,6 +72,8 @@ export class DualABAudioPlayer {
 
   private mode: ABMode = 'original';
   private loudnessMatched = true;
+  private lastAbLufsDiffDb = 0;
+  private lastRefLufsDiffRelativeToOrigDb: number | null = null;
   private originalCompensationDb = 0;
   private processedCompensationDb = 0;
   private referenceCompensationDb = 0;
@@ -101,9 +103,37 @@ export class DualABAudioPlayer {
 
   private toAudioBuffer(ctx: AudioContext, buf: StereoBuffer): AudioBuffer {
     const ab = ctx.createBuffer(2, buf.left.length, buf.sampleRate);
-    ab.copyToChannel(new Float32Array(buf.left), 0);
-    ab.copyToChannel(new Float32Array(buf.right), 1);
+    // Avoid cloning 60-150 MB Float32Arrays on 8 GB RAM laptops whenever backed by standard ArrayBuffer
+    const leftView =
+      buf.left.buffer instanceof ArrayBuffer
+        ? (buf.left as Float32Array<ArrayBuffer>)
+        : new Float32Array(buf.left);
+    const rightView =
+      buf.right.buffer instanceof ArrayBuffer
+        ? (buf.right as Float32Array<ArrayBuffer>)
+        : new Float32Array(buf.right);
+    ab.copyToChannel(leftView, 0);
+    ab.copyToChannel(rightView, 1);
     return ab;
+  }
+
+  private recomputeAbcCompensations(): void {
+    // Compute relative LUFS levels with Original = 0 dB baseline
+    const origRel = 0;
+    const procRel = this.procAudioBuf ? this.lastAbLufsDiffDb : null;
+    const refRel =
+      this.refAudioBuf && this.lastRefLufsDiffRelativeToOrigDb !== null
+        ? this.lastRefLufsDiffRelativeToOrigDb
+        : null;
+
+    // Anchor to the quietest loaded active source (strictly downward attenuation <= 0 dB — zero clipping!)
+    let anchor = origRel;
+    if (procRel !== null && procRel < anchor) anchor = procRel;
+    if (refRel !== null && refRel < anchor) anchor = refRel;
+
+    this.originalCompensationDb = Number((anchor - origRel).toFixed(3));
+    this.processedCompensationDb = procRel !== null ? Number((anchor - procRel).toFixed(3)) : 0;
+    this.referenceCompensationDb = refRel !== null ? Number((anchor - refRel).toFixed(3)) : 0;
   }
 
   loadBuffers(
@@ -132,9 +162,8 @@ export class DualABAudioPlayer {
     this.loopEndSec = norm.endSec;
     this.loopEnabled = norm.enabled;
 
-    // Bidirectional Equal-LUFS compensation: attenuate whichever of Original or Processed is louder (zero clipping)
-    this.processedCompensationDb = lufsDifferenceDb > 0 ? -lufsDifferenceDb : 0;
-    this.originalCompensationDb = lufsDifferenceDb < 0 ? lufsDifferenceDb : 0;
+    this.lastAbLufsDiffDb = Number.isFinite(lufsDifferenceDb) ? lufsDifferenceDb : 0;
+    this.recomputeAbcCompensations();
     if (!processed && this.mode === 'processed') {
       this.mode = 'original';
     }
@@ -145,20 +174,20 @@ export class DualABAudioPlayer {
     const resumeAt = wasPlaying ? this.getCurrentTime() : this.pauseOffset;
     if (!reference) {
       this.refAudioBuf = null;
-      this.referenceCompensationDb = 0;
+      this.lastRefLufsDiffRelativeToOrigDb = null;
+      this.recomputeAbcCompensations();
       if (this.mode === 'reference') {
         this.mode = this.procAudioBuf ? 'processed' : 'original';
-        this.updateSourceGains();
       }
+      this.updateSourceGains();
       return;
     }
 
     const ctx = this.ensureContext();
     this.refAudioBuf = this.toAudioBuffer(ctx, reference);
-    // Align reference downward relative to the active A/B loudness anchor
-    const anchorOffset = this.originalCompensationDb; // <= 0 when original was louder than processed
-    const refRelativeToAnchor = lufsDifferenceDb - anchorOffset;
-    this.referenceCompensationDb = refRelativeToAnchor > 0 ? -refRelativeToAnchor : 0;
+    this.lastRefLufsDiffRelativeToOrigDb = Number.isFinite(lufsDifferenceDb) ? lufsDifferenceDb : 0;
+    this.recomputeAbcCompensations();
+    this.updateSourceGains();
     if (wasPlaying) {
       void this.play(resumeAt);
     }
@@ -562,7 +591,8 @@ export async function decodeAudioFile(file: File): Promise<StereoBuffer> {
     (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
   const ctx = new AudioCtx();
   try {
-    const decoded = await ctx.decodeAudioData(arrayBuf.slice(0));
+    // Pass arrayBuf directly without .slice(0) to avoid doubling peak RAM (100-250 MB savings on 8 GB laptops)
+    const decoded = await ctx.decodeAudioData(arrayBuf);
     const left = new Float32Array(decoded.getChannelData(0));
     const right =
       decoded.numberOfChannels > 1

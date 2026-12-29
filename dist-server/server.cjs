@@ -24133,8 +24133,8 @@ function measureKickBassClash(input) {
   if (!fastMode && totalLen >= 4096) {
     const winSec = 10;
     const winSamples = Math.min(totalLen, Math.round(sampleRate * winSec));
-    const lp60 = designBiquad("lowpass", sampleRate, 60, 0.7071, 0);
-    const lp120 = designBiquad("lowpass", sampleRate, 120, 0.7071, 0);
+    const lp60 = designBiquad("lowpass", sampleRate, 58, 0.70710678, 0);
+    const bpKick = designBiquad("bandpass", sampleRate, 88, 1.4, 0);
     const envFrameLen = Math.max(256, Math.round(sampleRate * 0.04));
     const starts = totalLen <= Math.round(sampleRate * 22) ? [0] : [
       Math.round(totalLen * 0.12),
@@ -24159,7 +24159,7 @@ function measureKickBassClash(input) {
         slice = mono.subarray(segStart, segStart + segLen);
       }
       const subSig = applyBiquadCopy(slice, lp60);
-      const low120Sig = applyBiquadCopy(slice, lp120);
+      const kickSig = applyBiquadCopy(slice, bpKick);
       const frames = Math.floor(segLen / envFrameLen);
       if (frames < 8) continue;
       const subEnv = new Float64Array(frames);
@@ -24172,7 +24172,7 @@ function measureKickBassClash(input) {
         const base = f * envFrameLen;
         for (let i = 0; i < envFrameLen; i++) {
           const s = subSig[base + i];
-          const k = low120Sig[base + i] - s;
+          const k = kickSig[base + i];
           sSq += s * s;
           kSq += k * k;
         }
@@ -24737,7 +24737,12 @@ function detectResonances(powerSpec, sampleRate, fftSize) {
     const median = neighbors[Math.floor(neighbors.length / 2)] ?? -90;
     const excess = dbSpec[k] - median;
     if (excess >= 12 && dbSpec[k] > -46) {
-      const freqHz = Math.round(k * binHz);
+      const alpha = dbSpec[k - 1];
+      const beta = dbSpec[k];
+      const gamma = dbSpec[k + 1];
+      const denom = alpha - 2 * beta + gamma;
+      const delta = Math.abs(denom) > 1e-6 ? clamp(0.5 * (alpha - gamma) / denom, -0.5, 0.5) : 0;
+      const freqHz = Math.round((k + delta) * binHz);
       const existing = candidates.find((c) => Math.abs(c.frequencyHz - freqHz) / c.frequencyHz < 0.12);
       if (!existing) {
         candidates.push({

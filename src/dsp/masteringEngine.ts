@@ -13,6 +13,7 @@ import { analyzeAudioBuffer } from './analysisEngine';
 import {
   getMasteringProfile,
   MASTERING_QUALITY_POLICY,
+  resolveProcessingProfile,
   UNIFIED_MASTERING_PROFILES,
 } from './masteringProfiles';
 import { captureModuleMetrics, runModuleWithSelectiveRollback } from './moduleGuard';
@@ -29,6 +30,7 @@ import type {
   MasteringProfile,
   MasteringResult,
   ModuleExecutionLog,
+  ProcessingProfileId,
   ReferenceComparison,
   RollbackEvent,
   StereoBuffer,
@@ -186,6 +188,7 @@ export function runMasteringEngine(
     baselineAnalysis?: AnalysisReport;
     decisionPlan?: MasteringDecisionPlan | null;
     userControls?: MasteringControlsState | null;
+    processingProfile?: ProcessingProfileId;
   }
 ): MasteringResult {
   let currentBuf = cloneBuffer(source);
@@ -196,10 +199,15 @@ export function runMasteringEngine(
     options.genreOverride === 'auto' ? currentAnalysis.genre : options.genreOverride;
   const profile = getMasteringProfile(genre);
   const tuning = profile.adaptive;
+  const procProfile = resolveProcessingProfile(options.processingProfile);
   const modules: ModuleExecutionLog[] = [];
   const rollbacks: RollbackEvent[] = [];
 
-  const adapt = clamp(1.1 - options.preserveCharacterWeight * 0.65, 0.3, 0.85);
+  const adapt = clamp(
+    (1.1 - options.preserveCharacterWeight * 0.65) * procProfile.adaptationScale,
+    0.25,
+    0.95
+  );
 
   const pushBypass = (id: string, name: string, reason: string) => {
     const snap = captureModuleMetrics(currentAnalysis);
@@ -627,6 +635,8 @@ export function runMasteringEngine(
       const lim = applyTruePeakLimiter(safeBuf, effectiveCeilingDbtp);
       maxLimiterGr = lim.maxGainReductionDb;
       currentBuf = safeBuf;
+      // Refresh analysis immediately so downstream mastering rack logs reflect true post-limiter state
+      currentAnalysis = analyzeAudioBuffer(currentBuf, { fastMode: true, genreHint: genre });
     }
   } else {
     pushBypass(

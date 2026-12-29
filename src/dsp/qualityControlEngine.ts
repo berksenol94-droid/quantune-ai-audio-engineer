@@ -29,7 +29,8 @@ export function evaluateStageGate(
   prevAnalysis: AnalysisReport,
   candidateBuf: StereoBuffer,
   strictMode = true,
-  baselineAnalysis?: AnalysisReport
+  baselineAnalysis?: AnalysisReport,
+  customCeilingDbtp?: number
 ): StageGateDecision {
   const candidateAnalysis = analyzeAudioBuffer(candidateBuf, {
     fastMode: true,
@@ -60,11 +61,15 @@ export function evaluateStageGate(
     };
   }
 
-  // 3. Mastering True Peak ceiling violation (verified with 4x oversampling <= unified policy ceiling)
-  if (stage === 'mastering' && candidateAnalysis.truePeakDbtp > MASTERING_QUALITY_POLICY.ceilingDbtp + 0.02) {
+  // 3. Mastering True Peak ceiling violation (verified with 4x oversampling <= unified or stricter user ceiling)
+  const effectiveCeiling =
+    typeof customCeilingDbtp === 'number' && Number.isFinite(customCeilingDbtp)
+      ? Math.min(MASTERING_QUALITY_POLICY.ceilingDbtp, customCeilingDbtp)
+      : MASTERING_QUALITY_POLICY.ceilingDbtp;
+  if (stage === 'mastering' && candidateAnalysis.truePeakDbtp > effectiveCeiling + 0.02) {
     return {
       accepted: false,
-      reason: `Mastering 4x True Peak tavanı aşıldı (${candidateAnalysis.truePeakDbtp.toFixed(2)} dBTP > ${MASTERING_QUALITY_POLICY.ceilingDbtp.toFixed(2)} dBTP)`,
+      reason: `Mastering 4x True Peak tavanı aşıldı (${candidateAnalysis.truePeakDbtp.toFixed(2)} dBTP > ${effectiveCeiling.toFixed(2)} dBTP)`,
       restoredMetric: 'True Peak (dBTP)',
       candidateAnalysis,
     };
@@ -301,7 +306,8 @@ export function runIndependentQualityAudit(
   rollbacks: RollbackEvent[],
   targetLufs: number,
   processedBuffer?: StereoBuffer,
-  postExportComparison?: PostExportComparison | null
+  postExportComparison?: PostExportComparison | null,
+  customCeilingDbtp?: number
 ): QualityControlReport {
   const checks: QcCheckItem[] = [];
   const bandDeltas = computeEightBandDeltas(before, after);
@@ -416,9 +422,13 @@ export function runIndependentQualityAudit(
         : 'Stereo sahne faz güvenliğini bozmadan doğal genişlikte tutuldu',
   });
 
-  // 7. Loudness (ITU-R BS.1770-4, gereksiz artış engelli) & True Peak (4x Oversampled ≤ -1.20 dBTP)
+  // 7. Loudness (ITU-R BS.1770-4, gereksiz artış engelli) & True Peak (4x Oversampled ≤ -1.20 dBTP or stricter custom ceiling)
+  const effectiveQcCeiling =
+    typeof customCeilingDbtp === 'number' && Number.isFinite(customCeilingDbtp)
+      ? Math.min(MASTERING_QUALITY_POLICY.ceilingDbtp, customCeilingDbtp)
+      : MASTERING_QUALITY_POLICY.ceilingDbtp;
   const peakOk =
-    after.truePeakDbtp <= MASTERING_QUALITY_POLICY.ceilingDbtp &&
+    after.truePeakDbtp <= effectiveQcCeiling &&
     after.clippedSamples <= MASTERING_QUALITY_POLICY.maxClippedSamples;
   const lufsDelta = Number((after.integratedLufs - before.integratedLufs).toFixed(2));
   const unnecessaryLoudnessBoost =
@@ -430,13 +440,13 @@ export function runIndependentQualityAudit(
     metric: '7. Loudness (ITU-R BS.1770-4) & True Peak (4x OS)',
     beforeValue: `${before.integratedLufs.toFixed(1)} LUFS · ${before.truePeakDbtp.toFixed(2)} dBTP · ${before.clippedSamples} clip`,
     afterValue: `${after.integratedLufs.toFixed(1)} LUFS · ${after.truePeakDbtp.toFixed(2)} dBTP · ${after.clippedSamples} clip`,
-    threshold: `4x TP ≤ ${MASTERING_QUALITY_POLICY.ceilingDbtp.toFixed(2)} dBTP · Clip ≤ ${MASTERING_QUALITY_POLICY.maxClippedSamples} · Hedef ~${MASTERING_QUALITY_POLICY.nominalTargetLufs.toFixed(0)} LUFS (gereksiz artış yok)`,
+    threshold: `4x TP ≤ ${effectiveQcCeiling.toFixed(2)} dBTP · Clip ≤ ${MASTERING_QUALITY_POLICY.maxClippedSamples} · Hedef ~${MASTERING_QUALITY_POLICY.nominalTargetLufs.toFixed(0)} LUFS (gereksiz artış yok)`,
     verdict: !loudnessPeakFailed && lufsDiff <= 3.5 ? 'passed' : !loudnessPeakFailed ? 'warning' : 'failed',
     note: !peakOk
-      ? `4x True Peak / Clipping eşiği aşıldı: ölçüm ${after.truePeakDbtp.toFixed(2)} dBTP, ${after.clippedSamples} clip (kabul eşiği ≤ ${MASTERING_QUALITY_POLICY.ceilingDbtp.toFixed(2)} dBTP, ≤ ${MASTERING_QUALITY_POLICY.maxClippedSamples} clip)`
+      ? `4x True Peak / Clipping eşiği aşıldı: ölçüm ${after.truePeakDbtp.toFixed(2)} dBTP, ${after.clippedSamples} clip (kabul eşiği ≤ ${effectiveQcCeiling.toFixed(2)} dBTP, ≤ ${MASTERING_QUALITY_POLICY.maxClippedSamples} clip)`
       : unnecessaryLoudnessBoost
         ? `Gereksiz loudness artışı: ${before.integratedLufs.toFixed(1)} → ${after.integratedLufs.toFixed(1)} LUFS (+${lufsDelta.toFixed(1)} LU, kabul eşiği ~${MASTERING_QUALITY_POLICY.nominalTargetLufs.toFixed(0)} LUFS / ≤ +2.2 LU)`
-        : `4x oversampled True Peak ${after.truePeakDbtp.toFixed(2)} dBTP ≤ ${MASTERING_QUALITY_POLICY.ceilingDbtp.toFixed(2)} dBTP doğrulandı (Adaptif hedef ${targetLufs.toFixed(1)} LUFS — sadece ses artışı kalite sayılmaz)`,
+        : `4x oversampled True Peak ${after.truePeakDbtp.toFixed(2)} dBTP ≤ ${effectiveQcCeiling.toFixed(2)} dBTP doğrulandı (Adaptif hedef ${targetLufs.toFixed(1)} LUFS — sadece ses artışı kalite sayılmaz)`,
   });
 
   // 8. Dinamik Aralık (DR koruma — DR 12.3 → DR 9.0 gibi sıkıştırmaları reddeder!)
@@ -547,6 +557,7 @@ export interface ExportedWavAuditParams {
     header: ParsedWavHeader;
   };
   fastMode?: boolean;
+  customCeilingDbtp?: number;
 }
 
 export interface ExportedWavAuditResult {
@@ -599,7 +610,8 @@ export function auditExportedWavBytes(params: ExportedWavAuditParams): ExportedW
     params.rollbacks,
     params.targetLufs,
     decodedBuffer,
-    postExportComparison
+    postExportComparison,
+    params.customCeilingDbtp
   );
 
   return {

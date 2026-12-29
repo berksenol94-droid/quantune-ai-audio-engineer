@@ -143,24 +143,38 @@ function applySplitBandDynamicAttenuation(
   }
 }
 
+/**
+ * Mastering-grade Mid/Side Elliptical Mono Maker:
+ * Leaves Mid = 0.5 * (L + R) 100% bit-exact untouched (zero phase shift, zero crossover ripple),
+ * and applies a cascaded LR4 (24 dB/oct) High-Pass filter strictly to Side = 0.5 * (L - R) below crossoverHz.
+ */
 export function monoMakerBelowHz(buf: StereoBuffer, crossoverHz: number): void {
-  const lp = designBiquad('lowpass', buf.sampleRate, crossoverHz, 0.7071, 0);
-  const { b0, b1, b2, a1, a2 } = lp;
-  let x1L = 0, x2L = 0, y1L = 0, y2L = 0;
-  let x1R = 0, x2R = 0, y1R = 0, y2R = 0;
+  const safeHz = clamp(crossoverHz, 20, Math.min(400, buf.sampleRate * 0.25));
+  const hp = designBiquad('highpass', buf.sampleRate, safeHz, 0.70710678, 0);
+  const { b0, b1, b2, a1, a2 } = hp;
+  // Two cascaded 2nd-order Butterworth HPF stages = LR4 (24 dB/oct) strictly on Side channel
+  let x1a = 0, x2a = 0, y1a = 0, y2a = 0;
+  let x1b = 0, x2b = 0, y1b = 0, y2b = 0;
 
   for (let i = 0; i < buf.left.length; i++) {
     const xL = buf.left[i];
-    const lowL = Math.fround(b0 * xL + b1 * x1L + b2 * x2L - a1 * y1L - a2 * y2L);
-    x2L = x1L; x1L = xL; y2L = y1L; y1L = lowL;
-
     const xR = buf.right[i];
-    const lowR = Math.fround(b0 * xR + b1 * x1R + b2 * x2R - a1 * y1R - a2 * y2R);
-    x2R = x1R; x1R = xR; y2R = y1R; y1R = lowR;
+    const mid = 0.5 * (xL + xR);
+    const side = 0.5 * (xL - xR);
 
-    const lowMono = 0.5 * (lowL + lowR);
-    buf.left[i] = lowMono + (xL - lowL);
-    buf.right[i] = lowMono + (xR - lowR);
+    // Bit-exact fast path when sample is already mono and filter state is settled
+    if (side === 0 && x1a === 0 && x2a === 0 && y1a === 0 && y2a === 0 && x1b === 0 && x2b === 0 && y1b === 0 && y2b === 0) {
+      continue;
+    }
+
+    const s1 = b0 * side + b1 * x1a + b2 * x2a - a1 * y1a - a2 * y2a;
+    x2a = x1a; x1a = side; y2a = y1a; y1a = s1;
+
+    const s2 = b0 * s1 + b1 * x1b + b2 * x2b - a1 * y1b - a2 * y2b;
+    x2b = x1b; x1b = s1; y2b = y1b; y1b = s2;
+
+    buf.left[i] = mid + s2;
+    buf.right[i] = mid - s2;
   }
 }
 

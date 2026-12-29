@@ -112,8 +112,10 @@ export function runMixingEngine(
 ): MixingResult {
   const multitrackBuf = stems && stems.length > 0 ? mixMultitrackStems(stems) : null;
   let currentBuf = multitrackBuf ? multitrackBuf : cloneBuffer(source);
-  let currentAnalysis = initialAnalysis;
-  const sourceBaseline = baselineAnalysis ?? initialAnalysis;
+  let currentAnalysis = multitrackBuf
+    ? analyzeAudioBuffer(currentBuf, { fastMode: true, genreHint: initialAnalysis.genre })
+    : initialAnalysis;
+  const sourceBaseline = baselineAnalysis ?? currentAnalysis;
   const modules: ModuleExecutionLog[] = [];
   const rollbacks: RollbackEvent[] = [];
 

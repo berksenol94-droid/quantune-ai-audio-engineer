@@ -10,7 +10,7 @@
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
-    "test": "tsx --test src/dsp/dsp.test.ts src/dsp/integrity.test.ts src/dsp/transport.test.ts src/utils/signalChain.test.ts src/dsp/studioControls.test.ts src/dsp/visualizationData.test.ts src/dsp/stage5.test.ts src/dsp/stage6.test.ts electron/desktop.test.ts src/dsp/auditRemediation.test.ts",
+    "test": "tsx --test src/dsp/dsp.test.ts src/dsp/integrity.test.ts src/dsp/transport.test.ts src/utils/signalChain.test.ts src/dsp/studioControls.test.ts src/dsp/visualizationData.test.ts src/dsp/stage5.test.ts src/dsp/stage6.test.ts electron/desktop.test.ts src/dsp/auditRemediation.test.ts src/dsp/deepAuditFixes.test.ts",
     "test:dsp": "tsx --test src/dsp/dsp.test.ts",
     "test:integrity": "tsx --test src/dsp/integrity.test.ts",
     "test:transport": "tsx --test src/dsp/transport.test.ts",
@@ -23,6 +23,7 @@
     "test:real": "tsx --test src/dsp/realFile.test.ts",
     "electron:typecheck": "tsc -p electron/tsconfig.json --noEmit",
     "electron:build": "npm run build && node electron/build-desktop.mjs",
+    "electron:preflight": "node electron/check-win-packaging.mjs",
     "electron:start": "electron dist-electron/main.cjs",
     "electron:pack:win": "npm run electron:build && electron-builder --config electron/electron-builder.yml --win"
   },

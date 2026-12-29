@@ -210,7 +210,12 @@ function detectSubgenre(input: AudioIntelligenceInput): {
   };
 }
 
-function measureKickBassClash(input: AudioIntelligenceInput): KickBassClashMetrics {
+export function measureKickBassClash(
+  input: Pick<
+    AudioIntelligenceInput,
+    'mono' | 'stereoLeft' | 'stereoRight' | 'sampleRate' | 'bands8' | 'kickBassRatioDb' | 'fastMode'
+  >
+): KickBassClashMetrics {
   const { mono, stereoLeft, stereoRight, sampleRate, bands8, kickBassRatioDb, fastMode } = input;
   const subEnergyDb = bands8.sub20_60;
   const kickEnergyDb = bands8.bass60_120;
@@ -226,8 +231,9 @@ function measureKickBassClash(input: AudioIntelligenceInput): KickBassClashMetri
   if (!fastMode && totalLen >= 4096) {
     const winSec = 10;
     const winSamples = Math.min(totalLen, Math.round(sampleRate * winSec));
-    const lp60 = designBiquad('lowpass', sampleRate, 60, 0.7071, 0);
-    const lp120 = designBiquad('lowpass', sampleRate, 120, 0.7071, 0);
+    const lp60 = designBiquad('lowpass', sampleRate, 58, 0.70710678, 0);
+    // Dedicated 60-120 Hz kick body bandpass (avoids phase-mismatch leakage from LP120 - LP60 subtraction)
+    const bpKick = designBiquad('bandpass', sampleRate, 88, 1.4, 0);
     const envFrameLen = Math.max(256, Math.round(sampleRate * 0.04)); // 40ms envelope frames
 
     // Build up to 3 distributed segment start offsets covering early, middle/drop, and late sections
@@ -259,7 +265,7 @@ function measureKickBassClash(input: AudioIntelligenceInput): KickBassClashMetri
         slice = mono.subarray(segStart, segStart + segLen);
       }
       const subSig = applyBiquadCopy(slice, lp60);
-      const low120Sig = applyBiquadCopy(slice, lp120);
+      const kickSig = applyBiquadCopy(slice, bpKick);
 
       const frames = Math.floor(segLen / envFrameLen);
       if (frames < 8) continue;
@@ -274,7 +280,7 @@ function measureKickBassClash(input: AudioIntelligenceInput): KickBassClashMetri
         const base = f * envFrameLen;
         for (let i = 0; i < envFrameLen; i++) {
           const s = subSig[base + i];
-          const k = low120Sig[base + i] - s;
+          const k = kickSig[base + i];
           sSq += s * s;
           kSq += k * k;
         }

@@ -96,21 +96,22 @@ export function buildMasteringDecisionPlan(
   };
 
   // --- 3. Kick & Bass Balance ---
-  const needsKickBass = Math.abs(analysis.kickBassRatioDb) > 4.5 || clashScore >= 64;
+  const needsKickBass = Math.abs(analysis.kickBassRatioDb) > 4.5 || clashScore >= 60;
   const subAdjDb = needsKickBass
     ? Number(clamp(-analysis.kickBassRatioDb * 0.14 * (0.75 + adapt * 0.35), -0.7, 0.9).toFixed(2))
     : 0;
+  // Apply static kick support ONLY when kick body is genuinely recessed (> 3.5 dB); otherwise rely purely on dynamic Kick->Sub sidechain!
   const kickAdjDb =
-    needsKickBass && Math.abs(subAdjDb) < 0.35 && clashScore >= 64
-      ? Number(clamp(kickRecess > 3.5 ? 0.45 : -0.4, -0.5, 0.5).toFixed(2))
+    needsKickBass && Math.abs(subAdjDb) < 0.35 && clashScore >= 60 && kickRecess > 3.5
+      ? Number(clamp(0.45, 0, 0.5).toFixed(2))
       : 0;
   const kickBassBalance: DecisionDspOverrides['kickBassBalance'] = {
-    enabled: needsKickBass && (Math.abs(subAdjDb) >= 0.2 || Math.abs(kickAdjDb) >= 0.2),
+    enabled: needsKickBass && (clashScore >= 60 || Math.abs(subAdjDb) >= 0.2 || Math.abs(kickAdjDb) >= 0.2),
     subAdjDb,
     kickFocusHz: effectiveGenre === 'afro-house' ? 88 : 80,
     kickAdjDb,
     reason: needsKickBass
-      ? `Kick-bas çakışma skoru ${clashScore}/100 (${clashSeverity}, Sub/Kick ${signed(analysis.kickBassRatioDb)} dB) — kontrollü alt bant ayrımı`
+      ? `Kick-bas çakışma skoru ${clashScore}/100 (${clashSeverity}, Sub/Kick ${signed(analysis.kickBassRatioDb)} dB) — dinamik Kick→Sub sidechain ayrımı`
       : `Kick-bas ilişkisi dengeli (Çakışma ${clashScore}/100, Sub/Kick ${signed(analysis.kickBassRatioDb)} dB) — bypass`,
   };
 

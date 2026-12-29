@@ -401,17 +401,25 @@ export async function runOneClickPipeline(input: OrchestratorInput): Promise<Orc
       baselineAnalysis: beforeAnalysis,
       decisionPlan,
       userControls: input.masteringControls,
+      processingProfile: input.settings.processingProfile,
     });
     masteringProfile = masteringResult.profile;
     masteringModules = masteringResult.modules;
     characterPreservationPct = masteringResult.characterPreservationPct;
     rollbacks.push(...masteringResult.rollbacks);
+    const customCeiling =
+      input.masteringControls &&
+      !input.masteringControls.bypass &&
+      !input.masteringControls.limiter.bypass
+        ? input.masteringControls.limiter.ceilingDbtp
+        : undefined;
     const masterGate = evaluateStageGate(
       'mastering',
       currentAnalysis,
       masteringResult.buffer,
       input.settings.strictQcRollback,
-      beforeAnalysis
+      beforeAnalysis,
+      customCeiling
     );
     if (masterGate.accepted || hasUserMastering || Boolean(input.masteringControls?.bypass)) {
       currentBuf = masteringResult.buffer;
@@ -434,11 +442,17 @@ export async function runOneClickPipeline(input: OrchestratorInput): Promise<Orc
   }
   await yieldStep();
 
-  // Step 9: Pre-Export 9-Point Mandatory Independent Quality Control
+  // Step 9: Pre-Export 10-Point Mandatory Independent Quality Control
   t0 = performance.now();
-  mark(8, 'running', 'Export öncesi 9 zorunlu bağımsız kalite kontrolü ve gerçek PCM doğrulaması yapılıyor...');
+  mark(8, 'running', 'Export öncesi 10 zorunlu bağımsız kalite kontrolü ve gerçek PCM doğrulaması yapılıyor...');
   const manualGenreHint =
     input.settings.genreOverride === 'auto' ? undefined : input.settings.genreOverride;
+  const customQcCeiling =
+    input.masteringControls &&
+    !input.masteringControls.bypass &&
+    !input.masteringControls.limiter.bypass
+      ? input.masteringControls.limiter.ceilingDbtp
+      : undefined;
   let preExportAfterAnalysis = analyzeAudioBuffer(currentBuf, {
     fastMode: useFastPreScan,
     genreHint: manualGenreHint,
@@ -448,7 +462,9 @@ export async function runOneClickPipeline(input: OrchestratorInput): Promise<Orc
     preExportAfterAnalysis,
     rollbacks,
     masteringProfile.targetLufs,
-    currentBuf
+    currentBuf,
+    null,
+    customQcCeiling
   );
   mark(8, 'done', `Ön QC Kararı: ${preExportQcReport.overallStatus}`, Math.round(performance.now() - t0));
   await yieldStep();
@@ -643,6 +659,7 @@ export async function runOneClickPipeline(input: OrchestratorInput): Promise<Orc
           header: prepared.decodedHeader,
         },
         fastMode: useFastPreScan,
+        customCeilingDbtp: customQcCeiling,
       });
 
       // Displayed final metrics come directly from the exported 24-bit WAV file

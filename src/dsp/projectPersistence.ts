@@ -518,3 +518,102 @@ export function extractRestorableSettingsFromHistory(
       'natural-transparent',
   });
 }
+
+export const WORKSPACE_RECOVERY_STORAGE_KEY = 'quantune_workspace_recovery_draft_v1';
+
+export interface WorkspaceRecoveryDraft {
+  schemaVersion: typeof QUANTUNE_PROJECT_SCHEMA_VERSION;
+  savedAt: string;
+  disabledRepairModules: string[];
+  mixingControls: MixingControlsState;
+  masteringControls: MasteringControlsState;
+  lastTrackName?: string;
+}
+
+export interface StorageLike {
+  getItem(key: string): string | null;
+  setItem(key: string, value: string): void;
+  removeItem(key: string): void;
+}
+
+/**
+ * Saves lightweight (< 15 KB, zero PCM audio) workspace rack & repair toggles for crash/reload recovery.
+ */
+export function saveWorkspaceRecoveryDraft(
+  draft: Omit<WorkspaceRecoveryDraft, 'schemaVersion' | 'savedAt'> & { savedAt?: string },
+  storage?: StorageLike | null
+): boolean {
+  const target = storage ?? (typeof localStorage !== 'undefined' ? localStorage : null);
+  if (!target) return false;
+  try {
+    const clean: WorkspaceRecoveryDraft = {
+      schemaVersion: QUANTUNE_PROJECT_SCHEMA_VERSION,
+      savedAt: draft.savedAt ?? new Date().toISOString(),
+      disabledRepairModules: Array.from(new Set(draft.disabledRepairModules))
+        .filter((id): id is string => typeof id === 'string' && id.trim().length > 0 && !id.startsWith('__'))
+        .sort(),
+      mixingControls: sanitizeMixingControls(draft.mixingControls),
+      masteringControls: sanitizeMasteringControls(draft.masteringControls),
+      lastTrackName:
+        typeof draft.lastTrackName === 'string' && draft.lastTrackName.trim()
+          ? draft.lastTrackName.trim().slice(0, 200)
+          : undefined,
+    };
+    target.setItem(WORKSPACE_RECOVERY_STORAGE_KEY, JSON.stringify(clean));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Loads & validates workspace recovery draft. Automatically quarantines/clears corrupt JSON safely.
+ */
+export function loadWorkspaceRecoveryDraft(
+  storage?: StorageLike | null
+): WorkspaceRecoveryDraft | null {
+  const target = storage ?? (typeof localStorage !== 'undefined' ? localStorage : null);
+  if (!target) return null;
+  try {
+    const raw = target.getItem(WORKSPACE_RECOVERY_STORAGE_KEY);
+    if (!raw) return null;
+    if (raw.length > 64 * 1024) {
+      target.removeItem(WORKSPACE_RECOVERY_STORAGE_KEY);
+      return null;
+    }
+    const parsed = JSON.parse(raw) as Partial<WorkspaceRecoveryDraft> | null;
+    if (!parsed || typeof parsed !== 'object' || parsed.schemaVersion !== QUANTUNE_PROJECT_SCHEMA_VERSION) {
+      target.removeItem(WORKSPACE_RECOVERY_STORAGE_KEY);
+      return null;
+    }
+    return {
+      schemaVersion: QUANTUNE_PROJECT_SCHEMA_VERSION,
+      savedAt: typeof parsed.savedAt === 'string' ? parsed.savedAt : new Date().toISOString(),
+      disabledRepairModules: Array.isArray(parsed.disabledRepairModules)
+        ? parsed.disabledRepairModules.filter(
+            (id): id is string => typeof id === 'string' && id.trim().length > 0 && !id.startsWith('__')
+          )
+        : ['resonance-removal'],
+      mixingControls: sanitizeMixingControls(parsed.mixingControls),
+      masteringControls: sanitizeMasteringControls(parsed.masteringControls),
+      lastTrackName: typeof parsed.lastTrackName === 'string' ? parsed.lastTrackName.slice(0, 200) : undefined,
+    };
+  } catch {
+    try {
+      target.removeItem(WORKSPACE_RECOVERY_STORAGE_KEY);
+    } catch {
+      // ignore storage cleanup error
+    }
+    return null;
+  }
+}
+
+export function clearWorkspaceRecoveryDraft(storage?: StorageLike | null): void {
+  const target = storage ?? (typeof localStorage !== 'undefined' ? localStorage : null);
+  if (!target) return;
+  try {
+    target.removeItem(WORKSPACE_RECOVERY_STORAGE_KEY);
+  } catch {
+    // ignore
+  }
+}

@@ -398,7 +398,13 @@ function detectResonances(powerSpec: Float64Array, sampleRate: number, fftSize: 
 
     // Only flag genuine tonal spikes well above noise floor
     if (excess >= 12 && dbSpec[k] > -46) {
-      const freqHz = Math.round(k * binHz);
+      // 3-point parabolic log-magnitude interpolation for sub-bin frequency accuracy (~1 Hz vs ±6 Hz raw bin)
+      const alpha = dbSpec[k - 1];
+      const beta = dbSpec[k];
+      const gamma = dbSpec[k + 1];
+      const denom = alpha - 2 * beta + gamma;
+      const delta = Math.abs(denom) > 1e-6 ? clamp(0.5 * (alpha - gamma) / denom, -0.5, 0.5) : 0;
+      const freqHz = Math.round((k + delta) * binHz);
       // Avoid duplicate detections within 12% frequency bandwidth
       const existing = candidates.find((c) => Math.abs(c.frequencyHz - freqHz) / c.frequencyHz < 0.12);
       if (!existing) {

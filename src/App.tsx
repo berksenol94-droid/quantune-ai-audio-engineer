@@ -65,7 +65,9 @@ import {
   buildQuantuneProjectFile,
   buildSafeProjectFileName,
   extractRestorableSettingsFromHistory,
+  loadWorkspaceRecoveryDraft,
   parseQuantuneProjectJson,
+  saveWorkspaceRecoveryDraft,
   serializeQuantuneProjectFile,
 } from './dsp/projectPersistence';
 import { compareWithReference } from './dsp/referenceEngine';
@@ -289,18 +291,35 @@ export default function App() {
     return () => window.clearInterval(id);
   }, [isProcessing]);
 
-  const [disabledRepairModules, setDisabledRepairModules] = useState<Set<string>>(
-    () => new Set(['resonance-removal'])
-  );
+  const [disabledRepairModules, setDisabledRepairModules] = useState<Set<string>>(() => {
+    const draft = loadWorkspaceRecoveryDraft();
+    return new Set(draft?.disabledRepairModules ?? ['resonance-removal']);
+  });
   const [stems, setStems] = useState<StemTrack[]>([]);
-  const [mixingControls, setMixingControls] = useState<MixingControlsState>(createDefaultMixingControls);
-  const [masteringControls, setMasteringControls] = useState<MasteringControlsState>(createDefaultMasteringControls);
+  const [mixingControls, setMixingControls] = useState<MixingControlsState>(() => {
+    const draft = loadWorkspaceRecoveryDraft();
+    return draft?.mixingControls ?? createDefaultMixingControls();
+  });
+  const [masteringControls, setMasteringControls] = useState<MasteringControlsState>(() => {
+    const draft = loadWorkspaceRecoveryDraft();
+    return draft?.masteringControls ?? createDefaultMasteringControls();
+  });
   const [appliedMixingSig, setAppliedMixingSig] = useState<string>(() =>
-    JSON.stringify(createDefaultMixingControls())
+    JSON.stringify(loadWorkspaceRecoveryDraft()?.mixingControls ?? createDefaultMixingControls())
   );
   const [appliedMasteringSig, setAppliedMasteringSig] = useState<string>(() =>
-    JSON.stringify(createDefaultMasteringControls())
+    JSON.stringify(loadWorkspaceRecoveryDraft()?.masteringControls ?? createDefaultMasteringControls())
   );
+
+  // Persist lightweight crash/reload workspace recovery draft (rack controls + repair toggles only, zero PCM)
+  useEffect(() => {
+    saveWorkspaceRecoveryDraft({
+      disabledRepairModules: Array.from(disabledRepairModules),
+      mixingControls,
+      masteringControls,
+      lastTrackName: fileName || undefined,
+    });
+  }, [disabledRepairModules, mixingControls, masteringControls, fileName]);
 
   // Reference track state
   const [referenceAudio, setReferenceAudio] = useState<{

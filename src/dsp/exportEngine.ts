@@ -199,6 +199,112 @@ export function encodeWav24Bit(
 }
 
 /**
+ * Encodes a StereoBuffer into a studio-grade 16-bit PCM RIFF WAV file with
+ * true 2-LSB Triangular Probability Density Function (TPDF) dithering (zero DC bias,
+ * eliminates low-level harmonic quantization distortion on fade-outs and reverb tails).
+ */
+export function encodeWav16BitTpdf(
+  source: StereoBuffer,
+  targetSampleRate = 44100,
+  chunkSizeFrames = 32768,
+  signal?: AbortSignal
+): Uint8Array {
+  if (!source || !source.left || !source.right) {
+    throw new Error('encodeWav16BitTpdf: Geçersiz StereoBuffer (left/right kanalları eksik)');
+  }
+  if (source.left.length === 0 || source.left.length !== source.right.length) {
+    throw new Error(
+      `encodeWav16BitTpdf: Kanal uzunluk uyuşmazlığı veya boş tampon (L=${source.left.length}, R=${source.right.length})`
+    );
+  }
+  if (!Number.isFinite(source.sampleRate) || source.sampleRate < 8000 || source.sampleRate > 192000) {
+    throw new Error(`encodeWav16BitTpdf: Geçersiz kaynak sample rate (${source.sampleRate} Hz)`);
+  }
+  if (!Number.isFinite(targetSampleRate) || targetSampleRate < 8000 || targetSampleRate > 192000) {
+    throw new Error(`encodeWav16BitTpdf: Geçersiz hedef sample rate (${targetSampleRate} Hz)`);
+  }
+
+  const buf = source.sampleRate === targetSampleRate ? source : resampleBuffer(source, targetSampleRate);
+  const numChannels = 2;
+  const bytesPerSample = 2; // 16-bit signed little-endian PCM
+  const numFrames = buf.left.length;
+  const blockAlign = numChannels * bytesPerSample;
+  const byteRate = targetSampleRate * blockAlign;
+  const dataSize = numFrames * blockAlign;
+
+  if (dataSize <= 0 || dataSize > MAX_RIFF_DATA_BYTES) {
+    throw new Error(`encodeWav16BitTpdf: RIFF WAV veri boyutu sınır dışı (${dataSize} bayt)`);
+  }
+  if (dataSize + 44 > SAFE_BROWSER_WAV_BYTES) {
+    throw new Error(
+      `encodeWav16BitTpdf: Bellek tahsis sınırı aşıldı (${((dataSize + 44) / (1024 * 1024)).toFixed(1)} MB > 256 MB)`
+    );
+  }
+
+  const out = new ArrayBuffer(44 + dataSize);
+  const view = new DataView(out);
+  const bytes = new Uint8Array(out);
+
+  const writeStr = (offset: number, s: string) => {
+    for (let i = 0; i < s.length; i++) bytes[offset + i] = s.charCodeAt(i);
+  };
+
+  writeStr(0, 'RIFF');
+  view.setUint32(4, 36 + dataSize, true);
+  writeStr(8, 'WAVE');
+  writeStr(12, 'fmt ');
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true); // PCM
+  view.setUint16(22, numChannels, true);
+  view.setUint32(24, targetSampleRate, true);
+  view.setUint32(28, byteRate, true);
+  view.setUint16(32, blockAlign, true);
+  view.setUint16(34, 16, true);
+  writeStr(36, 'data');
+  view.setUint32(40, dataSize, true);
+
+  // Deterministic xorshift32 PRNG for reproducible, zero-DC 2-LSB TPDF dither (R1 - R2 in [-1, +1] LSB)
+  let seedL = 0x6d2b79f5;
+  let seedR = 0x9e3779b9;
+  const nextRandL = () => {
+    seedL ^= seedL << 13;
+    seedL ^= seedL >>> 17;
+    seedL ^= seedL << 5;
+    return (seedL >>> 0) / 4294967296;
+  };
+  const nextRandR = () => {
+    seedR ^= seedR << 13;
+    seedR ^= seedR >>> 17;
+    seedR ^= seedR << 5;
+    return (seedR >>> 0) / 4294967296;
+  };
+
+  let offset = 44;
+  const scale = 32767;
+  const safeChunk = Math.max(4096, Math.min(131072, Math.floor(chunkSizeFrames || 32768)));
+  for (let chunkStart = 0; chunkStart < numFrames; chunkStart += safeChunk) {
+    if (signal) throwIfAborted(signal, '16-bit TPDF WAV kodlama');
+    const chunkEnd = Math.min(numFrames, chunkStart + safeChunk);
+    for (let i = chunkStart; i < chunkEnd; i++) {
+      const rawL = buf.left[i];
+      const rawR = buf.right[i];
+      const safeL = Number.isFinite(rawL) ? clamp(rawL, -1, 1) : 0;
+      const safeR = Number.isFinite(rawR) ? clamp(rawR, -1, 1) : 0;
+      const tpdfL = nextRandL() - nextRandL(); // Triangular PDF in (-1, +1) LSB, mean = 0
+      const tpdfR = nextRandR() - nextRandR();
+      const l = Math.max(-32768, Math.min(32767, Math.round(safeL * scale + tpdfL)));
+      const r = Math.max(-32768, Math.min(32767, Math.round(safeR * scale + tpdfR)));
+
+      view.setInt16(offset, l, true);
+      view.setInt16(offset + 2, r, true);
+      offset += 4;
+    }
+  }
+
+  return bytes;
+}
+
+/**
  * Step 11 dedicated worker: allocates, encodes, header-verifies, SHA-256 hashes,
  * optionally disk-readback verifies, and re-opens/decodes the final 24-bit Stereo PCM WAV
  * master buffer bound to a specific runId.
