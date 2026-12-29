@@ -2,6 +2,7 @@ import React from 'react';
 import { RefreshCw } from 'lucide-react';
 import type { ABMode } from '../dsp/audioPlayer';
 import { MASTERING_PROFILES } from '../dsp/masteringEngine';
+import { PROCESSING_PROFILES, resolveProcessingProfile } from '../dsp/masteringProfiles';
 import type {
   MasteringControlsState,
   MixingControlsState,
@@ -144,6 +145,13 @@ export const RepairView: React.FC<RepairViewProps> = ({
                         </td>
                         <td className="py-3 px-4 text-[#CBD5E1] align-top">
                           <div>{mod.reason}</div>
+                          {mod.id === 'resonance-removal' && (
+                            <div className="text-[11px] text-[#94A3B8] mt-1">
+                              {isDisabled
+                                ? 'Güvenlik politikası gereği varsayılan kapalıdır. Modülü açıp zinciri yeniden çalıştırırsanız kullanıcı onaylı dar bant bastırma uygulanır.'
+                                : 'Kullanıcı onayı aktif — dar bant rezonanslar seçici rollback korumasıyla bastırılır.'}
+                            </div>
+                          )}
                           {mod.rolledBack && mod.rollbackReason && (
                             <div className="text-[11px] text-[#F59E0B] mt-1">
                               Seçici Rollback: {mod.rollbackReason}
@@ -411,6 +419,50 @@ export const MasteringView: React.FC<MasteringViewProps> = ({
             </>
           }
         />
+
+        {/* Processing Character Profile Selector (#1 Natural / Transparent, #2 Balanced / Studio) */}
+        <div className="pt-4 border-t border-[#202736] space-y-3">
+          <div className="flex flex-wrap items-baseline justify-between gap-2">
+            <div>
+              <div className="text-sm font-medium text-[#F8FAFC]">İşlem Karakter Profili</div>
+              <div className="text-xs text-[#8B97AD] mt-0.5">
+                Öncelik #1 Natural / Transparent (varsayılan) parçanın doğal tınısını azami korur; Balanced / Studio aynı QC sınırları içinde biraz daha belirgin stüdyo netliği sunar.
+              </div>
+            </div>
+            <span className="font-mono-tabular text-[11px] text-[#F59E0B]">
+              Aktif: {resolveProcessingProfile(settings.processingProfile).name}
+            </span>
+          </div>
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+            {(['natural-transparent', 'balanced-studio'] as const).map((profileId) => {
+              const spec = PROCESSING_PROFILES[profileId];
+              const isSelected = resolveProcessingProfile(settings.processingProfile).id === profileId;
+              return (
+                <button
+                  key={profileId}
+                  type="button"
+                  onClick={() =>
+                    onUpdateSettings({
+                      processingProfile: profileId,
+                      preserveCharacterWeight: spec.defaultPreserveCharacterWeight,
+                    })
+                  }
+                  className={`text-left p-3.5 rounded-md border transition-colors cursor-pointer ${
+                    isSelected
+                      ? 'bg-[#1A2130] border-[#F59E0B]'
+                      : 'bg-[#0E1118] border-[#222938] hover:border-[#37435B]'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-semibold text-[#F8FAFC]">{spec.name}</span>
+                    <span className="font-mono-tabular text-[11px] text-[#F59E0B]">{spec.badge}</span>
+                  </div>
+                  <p className="text-[11px] text-[#94A3B8] mt-1 leading-relaxed">{spec.description}</p>
+                </button>
+              );
+            })}
+          </div>
+        </div>
 
         {/* Character Preservation Slider */}
         <div className="pt-4 border-t border-[#202736] flex flex-wrap items-center justify-between gap-4">

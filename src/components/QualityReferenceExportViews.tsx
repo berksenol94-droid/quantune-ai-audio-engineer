@@ -8,8 +8,11 @@ import {
   FileJson,
   FileText,
   FlaskConical,
+  FolderOpen,
   GitCompare,
   HardDrive,
+  RotateCcw,
+  Save,
   Search,
   ShieldAlert,
   ShieldCheck,
@@ -24,6 +27,7 @@ import {
   type ExportFormatId,
   type VerifiedFormatExportResult,
 } from '../dsp/exportVerification';
+import { PROCESSING_PROFILES, resolveProcessingProfile } from '../dsp/masteringProfiles';
 import type { ResonanceAuditionState } from '../dsp/resonanceAudition';
 import { compareHistoryRecords } from '../dsp/sessionHistory';
 import { DEMO_TRACK_PRESETS } from '../dsp/synthesizer';
@@ -54,8 +58,28 @@ export interface ServerEncoderCapabilities {
     pcm16: boolean;
     mp3: boolean;
     flac: boolean;
+    aac: boolean;
   };
   platform: string;
+}
+
+export interface DesktopRuntimeUiInfo {
+  appVersion: string;
+  electronVersion: string;
+  nodeVersion: string;
+  platform: string;
+  arch: string;
+  lowRamProfile: '8gb' | 'standard';
+  safeGraphics: boolean;
+  serverUrl: string;
+  projectsDir: string;
+  bundledFfmpeg: boolean;
+}
+
+export interface DesktopSavedProjectItem {
+  fileName: string;
+  sizeBytes: number;
+  modifiedAt: string;
 }
 
 /* ==================== QUALITY CONTROL VIEW ==================== */
@@ -101,7 +125,7 @@ export const QualityControlView: React.FC<QualityControlViewProps> = ({
       <section className="bg-[#131720] border border-[#262D3D] rounded-lg p-6">
         <StudioPageHeader
           title="Independent Quality Control Engine"
-          description="Diğer DSP modüllerinden bağımsız 9 noktalı denetim uygular; yalnızca ses yüksekliği artışını kalite kabul etmez, bozulma görürse geri alır ve başarısız QC durumunda dışa aktarımı engeller."
+          description="Diğer DSP modüllerinden bağımsız 10 noktalı denetim uygular; yalnızca ses yüksekliği artışını kalite kabul etmez, bozulma görürse geri alır ve başarısız QC durumunda dışa aktarımı engeller."
           meta={
             <>
               <span>Kaynak Türü: {sourceOrigin === 'user' ? 'Kullanıcı Ses Dosyası' : 'Diagnostic Test Sinyali'}</span>
@@ -138,7 +162,7 @@ export const QualityControlView: React.FC<QualityControlViewProps> = ({
             title={hasSource ? 'Kalite kontrol denetimi henüz çalıştırılmadı' : 'Önce bir ses dosyası yükleyin'}
             description={
               hasSource
-                ? 'Export sonrası WAV doğrulaması ve 9 noktalı bağımsız QC raporunu oluşturmak için ANALYZE & IMPROVE zincirini başlatın.'
+                ? 'Export sonrası WAV doğrulaması ve 10 noktalı bağımsız QC raporunu oluşturmak için ANALYZE & IMPROVE zincirini başlatın.'
                 : 'Bağımsız kalite kontrol tablosunu görmek için Dashboard üzerinden bir ses dosyası yükleyin.'
             }
             actionLabel={hasSource ? 'ANALYZE & IMPROVE Başlat' : "Dashboard'a Git ve Ses Yükle"}
@@ -468,7 +492,7 @@ export const QualityControlView: React.FC<QualityControlViewProps> = ({
               Dahili DSP Doğrulama Matrisi (Geliştirici / Diagnostic)
             </h2>
             <p className="text-xs text-[#8B97AD] mt-1">
-              Bu matris dahili sentetik sinyallerle DSP motorlarını doğrular; gerçek müzik testinin yerine geçmez. Gerçek dosyanızın sonucu yukarıdaki 9-Noktalı Bağımsız QC tablosundadır.
+              Bu matris dahili sentetik sinyallerle DSP motorlarını doğrular; gerçek müzik testinin yerine geçmez. Gerçek dosyanızın sonucu yukarıdaki 10-Noktalı Bağımsız QC tablosundadır.
             </p>
           </div>
           <button
@@ -893,7 +917,7 @@ export const ExportCenterView: React.FC<ExportCenterViewProps> = ({
   );
   const canExport = gate.allowed;
 
-  const formatList: ExportFormatId[] = ['wav24', 'wav16', 'flac', 'mp3'];
+  const formatList: ExportFormatId[] = ['wav24', 'wav16', 'flac', 'mp3', 'aac'];
 
   const isFormatAvailable = (fmt: ExportFormatId): boolean => {
     if (!serverCapabilities.checked) return true;
@@ -902,6 +926,7 @@ export const ExportCenterView: React.FC<ExportCenterViewProps> = ({
     if (fmt === 'wav16') return serverCapabilities.encoders.pcm16;
     if (fmt === 'flac') return serverCapabilities.encoders.flac;
     if (fmt === 'mp3') return serverCapabilities.encoders.mp3;
+    if (fmt === 'aac') return serverCapabilities.encoders.aac;
     return false;
   };
 
@@ -910,7 +935,7 @@ export const ExportCenterView: React.FC<ExportCenterViewProps> = ({
       <section className="bg-[#131720] border border-[#262D3D] rounded-lg p-6 space-y-5">
         <StudioPageHeader
           title="Export Center"
-          description="Her WAV, MP3 ve FLAC çıktısı gerçek dosya olarak üretilir, diskten yeniden açılır, bağımsız LUFS / 4x True Peak / Clipping / Faz QC'den geçirilir ve yalnızca QC PASS verirse indirilebilir."
+          description="Her WAV (24-bit / 16-bit TPDF), FLAC, MP3 ve AAC/M4A çıktısı gerçek dosya olarak üretilir, diskten yeniden açılır, bağımsız LUFS / 4x True Peak / Clipping / Faz QC'den geçirilir ve yalnızca QC PASS verirse indirilebilir."
           meta={
             session ? (
               <>
@@ -926,7 +951,7 @@ export const ExportCenterView: React.FC<ExportCenterViewProps> = ({
                   FFmpeg:{' '}
                   {serverCapabilities.checked
                     ? serverCapabilities.ffmpeg && serverCapabilities.ffprobe
-                      ? 'Hazır (WAV / FLAC / MP3)'
+                      ? 'Hazır (WAV / FLAC / MP3 / AAC)'
                       : 'Bulunamadı'
                     : 'Kontrol ediliyor…'}
                 </span>
@@ -936,7 +961,7 @@ export const ExportCenterView: React.FC<ExportCenterViewProps> = ({
                 Yerel Kodlayıcılar:{' '}
                 {serverCapabilities.checked
                   ? serverCapabilities.ffmpeg && serverCapabilities.ffprobe
-                    ? 'WAV 24/16 · FLAC 24-bit · MP3 320 kbps'
+                    ? 'WAV 24/16 TPDF · FLAC 24-bit · MP3 320k · AAC 256k'
                     : 'FFmpeg bulunamadı'
                   : 'Kontrol ediliyor…'}
               </span>
@@ -982,7 +1007,7 @@ export const ExportCenterView: React.FC<ExportCenterViewProps> = ({
                   <CheckCircle2 className="w-4 h-4 text-[#16A34A] shrink-0" />
                   <span>
                     QC Onaylı Master: <strong>{session.fileName}</strong> · {session.afterAnalysis.integratedLufs.toFixed(2)} LUFS ·{' '}
-                    {session.afterAnalysis.truePeakDbtp.toFixed(2)} dBTP · DR {session.afterAnalysis.dynamicRangeDr.toFixed(1)} · 0 Clip
+                    {session.afterAnalysis.truePeakDbtp.toFixed(2)} dBTP · DR {session.afterAnalysis.dynamicRangeDr.toFixed(1)} · {session.afterAnalysis.clippedSamples} Clip
                   </span>
                 </div>
                 <span className="font-mono-tabular text-[#8B97AD]">
@@ -1232,16 +1257,31 @@ interface ProjectHistoryViewProps {
   history: ProjectHistoryRecord[];
   onDeleteRecord: (id: string) => void;
   onClearHistory: () => void;
+  onSaveProject?: () => void;
+  onOpenProjectFile?: (file: File) => void;
+  onRestoreHistoryRecord?: (record: ProjectHistoryRecord) => void;
+  projectStatusMessage?: string | null;
+  desktopProjects?: DesktopSavedProjectItem[];
+  onLoadDesktopProject?: (fileName: string) => void;
+  onOpenDesktopProjectsFolder?: () => void;
 }
 
 export const ProjectHistoryView: React.FC<ProjectHistoryViewProps> = ({
   history,
   onDeleteRecord,
   onClearHistory,
+  onSaveProject,
+  onOpenProjectFile,
+  onRestoreHistoryRecord,
+  projectStatusMessage,
+  desktopProjects = [],
+  onLoadDesktopProject,
+  onOpenDesktopProjectsFolder,
 }) => {
   const [query, setQuery] = useState('');
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [compareIds, setCompareIds] = useState<string[]>([]);
+  const projectFileInputRef = useRef<HTMLInputElement | null>(null);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -1273,12 +1313,109 @@ export const ProjectHistoryView: React.FC<ProjectHistoryViewProps> = ({
 
   return (
     <div className="space-y-6">
+      {/* Project Save / Open / Restore Bar (.quantune.json) */}
+      <section className="bg-[#131720] border border-[#262D3D] rounded-lg p-6 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-4">
+          <div>
+            <h2 className="text-base font-semibold text-[#F8FAFC]">
+              Proje Kaydetme, Açma &amp; Geri Yükleme (.quantune.json)
+            </h2>
+            <p className="text-xs text-[#8B97AD] mt-1">
+              Mevcut işlem profilinizi, motor ayarlarınızı, Mixing/Mastering kontrol rafınızı, Repair modül tercihlerinizi ve kaynak SHA-256 bilgisini ses verisi kopyalamadan taşınabilir proje dosyası olarak kaydedin veya geri yükleyin.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2.5">
+            {onSaveProject && (
+              <button
+                type="button"
+                onClick={onSaveProject}
+                className="inline-flex items-center gap-2 px-3.5 py-2 rounded-md bg-[#F59E0B] hover:bg-[#D97706] text-[#0B0D11] text-xs font-semibold cursor-pointer whitespace-nowrap"
+              >
+                <Save className="w-3.5 h-3.5" />
+                Projeyi Kaydet (.quantune.json)
+              </button>
+            )}
+            {onOpenProjectFile && (
+              <>
+                <input
+                  ref={projectFileInputRef}
+                  type="file"
+                  accept=".quantune.json,.json,application/json"
+                  className="hidden"
+                  onChange={(e) => {
+                    const file = e.target.files?.[0];
+                    if (file) onOpenProjectFile(file);
+                    e.target.value = '';
+                  }}
+                />
+                <button
+                  type="button"
+                  onClick={() => projectFileInputRef.current?.click()}
+                  className="inline-flex items-center gap-2 px-3.5 py-2 rounded-md bg-[#1B2230] hover:bg-[#252E40] border border-[#2D364A] text-[#E6EAF2] text-xs font-medium cursor-pointer whitespace-nowrap"
+                >
+                  <FolderOpen className="w-3.5 h-3.5 text-[#F59E0B]" />
+                  Proje Aç (.quantune.json)
+                </button>
+              </>
+            )}
+            {onOpenDesktopProjectsFolder && (
+              <button
+                type="button"
+                onClick={onOpenDesktopProjectsFolder}
+                className="inline-flex items-center gap-2 px-3 py-2 rounded-md bg-[#0E1118] hover:bg-[#1A2130] border border-[#262D3D] text-[#CBD5E1] text-xs font-medium cursor-pointer whitespace-nowrap"
+              >
+                <FolderOpen className="w-3.5 h-3.5" />
+                Proje Klasörünü Aç
+              </button>
+            )}
+          </div>
+        </div>
+
+        {projectStatusMessage && (
+          <div className="bg-[#0E1118] border border-[#262D3D] rounded-md px-3.5 py-2 text-xs text-[#E6EAF2]">
+            {projectStatusMessage}
+          </div>
+        )}
+
+        {desktopProjects.length > 0 && onLoadDesktopProject && (
+          <div className="pt-3 border-t border-[#202736] space-y-2">
+            <div className="text-xs font-medium text-[#CBD5E1]">
+              Masaüstü Proje Klasöründeki Kayıtlar ({desktopProjects.length})
+            </div>
+            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2.5">
+              {desktopProjects.slice(0, 9).map((item) => (
+                <div
+                  key={item.fileName}
+                  className="flex items-center justify-between gap-2 bg-[#0E1118] border border-[#222938] rounded-md px-3 py-2 text-xs"
+                >
+                  <div className="min-w-0">
+                    <div className="font-mono-tabular text-[#F8FAFC] truncate" title={item.fileName}>
+                      {item.fileName}
+                    </div>
+                    <div className="text-[11px] text-[#8B97AD]">
+                      {(item.sizeBytes / 1024).toFixed(1)} KB · {new Date(item.modifiedAt).toLocaleString('tr-TR')}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => onLoadDesktopProject(item.fileName)}
+                    className="px-2.5 py-1 rounded bg-[#1B2230] hover:bg-[#252E40] border border-[#2D364A] text-[11px] font-medium text-[#F59E0B] cursor-pointer shrink-0"
+                  >
+                    Aç
+                  </button>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+      </section>
+
       <section className="bg-[#131720] border border-[#262D3D] rounded-lg p-6 space-y-5">
         <div className="flex flex-wrap items-center justify-between gap-4 pb-4 border-b border-[#202736]">
           <div>
             <h1 className="text-xl font-semibold text-[#F8FAFC]">Project History</h1>
             <p className="text-xs text-[#8B97AD] mt-1">
-              Oturum geçmişinde ses dosyası saklanmaz; yalnızca akustik ölçümler, ayarlar, QC raporları ve SHA-256 kayıtları yerel tarayıcıda tutulur. İki kaydı seçerek yan yana karşılaştırabilirsiniz.
+              Oturum geçmişinde ses dosyası saklanmaz; yalnızca akustik ölçümler, ayarlar, QC raporları ve SHA-256 kayıtları yerel tarayıcıda tutulur. Herhangi bir oturumun ayarlarını tek tıkla geri yükleyebilir veya iki kaydı yan yana karşılaştırabilirsiniz.
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-3">
@@ -1463,6 +1600,18 @@ export const ProjectHistoryView: React.FC<ProjectHistoryViewProps> = ({
                         </td>
                         <td className="py-3 px-3 text-right whitespace-nowrap">
                           <div className="inline-flex items-center gap-1.5">
+                            {onRestoreHistoryRecord && rec.settingsSnapshot && (
+                              <button
+                                type="button"
+                                onClick={() => onRestoreHistoryRecord(rec)}
+                                title="Bu oturumun motor ayarlarını geri yükle"
+                                aria-label={`${rec.fileName} ayarlarını geri yükle`}
+                                className="inline-flex items-center gap-1 px-2 py-1 rounded bg-[#0E1118] hover:bg-[#1B2230] border border-[#262D3D] text-[11px] text-[#F59E0B] cursor-pointer"
+                              >
+                                <RotateCcw className="w-3 h-3" />
+                                Geri Yükle
+                              </button>
+                            )}
                             <button
                               type="button"
                               onClick={() => setExpandedId(isExpanded ? null : rec.id)}
@@ -1527,6 +1676,10 @@ export const ProjectHistoryView: React.FC<ProjectHistoryViewProps> = ({
                                 {rec.settingsSnapshot ? (
                                   <div className="font-mono-tabular text-[11px] text-[#CBD5E1] space-y-0.5">
                                     <div>
+                                      Profil: {resolveProcessingProfile(rec.settingsSnapshot.processingProfile).name} · Karakter %
+                                      {Math.round(rec.settingsSnapshot.preserveCharacterWeight * 100)}
+                                    </div>
+                                    <div>
                                       Örnekleme: {rec.settingsSnapshot.exportSampleRate} Hz · Katı QC:{' '}
                                       {rec.settingsSnapshot.strictQcRollback ? 'Açık' : 'Kapalı'}
                                     </div>
@@ -1584,13 +1737,19 @@ interface SettingsViewProps {
   settings: EngineSettings;
   onUpdateSettings: (patch: Partial<EngineSettings>) => void;
   onResetSettings: () => void;
+  desktopRuntime?: DesktopRuntimeUiInfo | null;
+  onOpenDesktopProjectsFolder?: () => void;
 }
 
 export const SettingsView: React.FC<SettingsViewProps> = ({
   settings,
   onUpdateSettings,
   onResetSettings,
+  desktopRuntime,
+  onOpenDesktopProjectsFolder,
 }) => {
+  const activeProfileSpec = resolveProcessingProfile(settings.processingProfile);
+
   return (
     <div className="space-y-6">
       <section className="bg-[#131720] border border-[#262D3D] rounded-lg p-6 space-y-6">
@@ -1598,7 +1757,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           <div>
             <h1 className="text-xl font-semibold text-[#F8FAFC]">Settings &amp; Donanım Optimizasyonu</h1>
             <p className="text-xs text-[#8B97AD] mt-1">
-              Hedef profil: Windows 11 · 8 GB RAM · Intel CPU · NVIDIA RTX 3050 Laptop. Bellek kontrollü chunk tabanlı DSP işleme.
+              Hedef profil: Windows 11 · 8 GB RAM · CPU-Only Deterministik DSP (RTX 3050 yalnızca arayüz hızlandırması içindir; tüm ses analizi ve mastering işlemleri CPU üzerinde çalışır).
             </p>
           </div>
           <button
@@ -1608,6 +1767,56 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           >
             Varsayılanlara Dön
           </button>
+        </div>
+
+        {/* Processing Character Profile (#1 Natural/Transparent, #2 Balanced/Studio) */}
+        <div className="pb-5 border-b border-[#202736] space-y-3">
+          <div className="flex flex-wrap items-baseline justify-between gap-2">
+            <div>
+              <h2 className="text-sm font-semibold text-[#F8FAFC]">
+                İşlem Karakter Profili (Mastering &amp; Mixing Yaklaşımı)
+              </h2>
+              <p className="text-xs text-[#8B97AD] mt-0.5">
+                Varsayılan öncelik Natural / Transparent olarak ayarlıdır; her iki profil de aynı 10 noktalı bağımsız QC ve -1.2 dBTP tavan korumasını zorunlu kılar.
+              </p>
+            </div>
+            <span className="font-mono-tabular text-xs text-[#F59E0B]">
+              Aktif: {activeProfileSpec.name}
+            </span>
+          </div>
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            {(['natural-transparent', 'balanced-studio'] as const).map((profileId) => {
+              const spec = PROCESSING_PROFILES[profileId];
+              const selected = activeProfileSpec.id === profileId;
+              return (
+                <button
+                  key={profileId}
+                  type="button"
+                  onClick={() =>
+                    onUpdateSettings({
+                      processingProfile: profileId,
+                      preserveCharacterWeight: spec.defaultPreserveCharacterWeight,
+                    })
+                  }
+                  className={`text-left p-4 rounded-md border transition-colors cursor-pointer ${
+                    selected
+                      ? 'bg-[#1A2130] border-[#F59E0B]'
+                      : 'bg-[#0E1118] border-[#222938] hover:border-[#37435B]'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-sm font-semibold text-[#F8FAFC]">{spec.name}</span>
+                    <span className="font-mono-tabular text-[11px] text-[#F59E0B]">{spec.badge}</span>
+                  </div>
+                  <p className="text-xs text-[#94A3B8] mt-1.5 leading-relaxed">{spec.description}</p>
+                  <div className="mt-2.5 pt-2 border-t border-[#1F2636] font-mono-tabular text-[11px] text-[#8B97AD] flex items-center justify-between">
+                    <span>Karakter Koruma: %{Math.round(spec.defaultPreserveCharacterWeight * 100)}</span>
+                    <span>Maks Limiter GR ≤ {spec.maxLimiterGrCapDb.toFixed(1)} dB</span>
+                  </div>
+                </button>
+              );
+            })}
+          </div>
         </div>
 
         <div className="grid grid-cols-1 md:grid-cols-2 gap-6 text-xs">
@@ -1705,6 +1914,35 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             </label>
           </div>
         </div>
+
+        {/* Electron Desktop Runtime Diagnostics (shown cleanly when running inside Electron) */}
+        {desktopRuntime && (
+          <div className="pt-5 border-t border-[#202736] flex flex-wrap items-center justify-between gap-4 text-xs">
+            <div className="space-y-1">
+              <div className="font-semibold text-[#F8FAFC]">
+                Electron Masaüstü Çalışma Ortamı (v{desktopRuntime.appVersion})
+              </div>
+              <div className="font-mono-tabular text-[11px] text-[#94A3B8]">
+                RAM Profili: {desktopRuntime.lowRamProfile === '8gb' ? '8 GB Düşük Bellek Koruması' : 'Standart'} ·
+                Gömülü FFmpeg: {desktopRuntime.bundledFfmpeg ? 'Hazır' : 'Sistem PATH'} ·
+                Grafik: {desktopRuntime.safeGraphics ? 'Güvenli Yazılım Modu' : 'Standart'}
+              </div>
+              <div className="font-mono-tabular text-[11px] text-[#8B97AD]">
+                Proje Klasörü: {desktopRuntime.projectsDir}
+              </div>
+            </div>
+            {onOpenDesktopProjectsFolder && (
+              <button
+                type="button"
+                onClick={onOpenDesktopProjectsFolder}
+                className="inline-flex items-center gap-2 px-3.5 py-2 rounded-md bg-[#1B2230] hover:bg-[#252E40] border border-[#2D364A] text-[#E6EAF2] text-xs font-medium cursor-pointer whitespace-nowrap"
+              >
+                <FolderOpen className="w-3.5 h-3.5 text-[#F59E0B]" />
+                Proje Klasörünü Aç
+              </button>
+            )}
+          </div>
+        )}
       </section>
     </div>
   );

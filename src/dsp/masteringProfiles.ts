@@ -1,9 +1,62 @@
-import type { GenreId, MasteringProfile } from './types';
+import type { GenreId, MasteringProfile, ProcessingProfileId } from './types';
+
+export interface ProcessingProfileSpec {
+  id: ProcessingProfileId;
+  priorityRank: 1 | 2;
+  name: string;
+  shortLabel: string;
+  badge: string;
+  description: string;
+  defaultPreserveCharacterWeight: number;
+  adaptationScale: number;
+  maxLimiterGrCapDb: number;
+}
+
+/**
+ * Studio Processing Character Profiles:
+ * #1 Priority (Default): Natural / Transparent — maximum original character & DR preservation.
+ * #2 Choice: Balanced / Studio — slightly more decisive tonal & dynamic polish within strict 10-point QC.
+ */
+export const PROCESSING_PROFILES: Record<ProcessingProfileId, ProcessingProfileSpec> = {
+  'natural-transparent': {
+    id: 'natural-transparent',
+    priorityRank: 1,
+    name: 'Natural / Transparent',
+    shortLabel: 'Natural / Transparent',
+    badge: 'Öncelik #1 · Varsayılan',
+    description:
+      'Minimum müdahale ile parçanın doğal tınısını, vokal sıcaklığını ve dinamik nefesini azami düzeyde korur. Sıkıştırma ve limiter kazanç azaltımı en şeffaf sınırlarda tutulur.',
+    defaultPreserveCharacterWeight: 0.78,
+    adaptationScale: 0.8,
+    maxLimiterGrCapDb: 1.5,
+  },
+  'balanced-studio': {
+    id: 'balanced-studio',
+    priorityRank: 2,
+    name: 'Balanced / Studio',
+    shortLabel: 'Balanced / Studio',
+    badge: 'Tercih #2 · Dengeli Stüdyo',
+    description:
+      'Aynı -14.0 LUFS / -1.2 dBTP ve 10 noktalı QC sınırları içinde biraz daha kararlı tonal netlik, kick-bas ayrımı ve stüdyo tutkalı sağlar.',
+    defaultPreserveCharacterWeight: 0.55,
+    adaptationScale: 1.0,
+    maxLimiterGrCapDb: 1.8,
+  },
+};
+
+export function resolveProcessingProfile(
+  profile?: ProcessingProfileId
+): ProcessingProfileSpec {
+  if (profile === 'balanced-studio') {
+    return PROCESSING_PROFILES['balanced-studio'];
+  }
+  return PROCESSING_PROFILES['natural-transparent'];
+}
 
 /**
  * Single technical quality policy enforced identically across ALL mastering profiles
  * (Deep House, Afro House, Arabic Deep House, Melodic House, Organic House, Unknown / Hybrid)
- * and across both the primary TypeScript engine and the exported Python desktop engine.
+ * and across both the primary TypeScript engine and the desktop runtime.
  */
 export interface MasteringQualityPolicy {
   readonly nominalTargetLufs: number;

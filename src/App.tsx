@@ -25,6 +25,8 @@ import {
   QualityControlView,
   ReferenceMatchingView,
   SettingsView,
+  type DesktopRuntimeUiInfo,
+  type DesktopSavedProjectItem,
   type ServerEncoderCapabilities,
 } from './components/QualityReferenceExportViews';
 import { SignalChainStrip } from './components/SignalChainStrip';
@@ -59,6 +61,13 @@ import {
   generateRunId,
   runOneClickPipeline,
 } from './dsp/orchestrator';
+import {
+  buildQuantuneProjectFile,
+  buildSafeProjectFileName,
+  extractRestorableSettingsFromHistory,
+  parseQuantuneProjectJson,
+  serializeQuantuneProjectFile,
+} from './dsp/projectPersistence';
 import { compareWithReference } from './dsp/referenceEngine';
 import {
   evaluateMemoryBudgetGuard,
@@ -169,14 +178,41 @@ const DEFAULT_SETTINGS: EngineSettings = {
   chunkSizeFrames: 32768,
   fastPreScanMode: true,
   strictQcRollback: true,
-  preserveCharacterWeight: 0.65,
+  preserveCharacterWeight: 0.78,
   genreOverride: 'auto',
+  processingProfile: 'natural-transparent',
   referenceMatchEnabled: false,
   referenceStrengthPct: 55,
   loudnessMatchedAB: true,
   exportSampleRate: 48000,
   ramBudgetGb: 8,
 };
+
+interface QuantuneWindowDesktopBridge {
+  isDesktop: true;
+  platform: string;
+  getRuntimeInfo: () => Promise<DesktopRuntimeUiInfo>;
+  openProjectsFolder: () => Promise<{ ok: boolean; path: string; error?: string }>;
+  saveProjectFile?: (payload: {
+    fileName: string;
+    jsonContent: string;
+  }) => Promise<{ ok: boolean; fileName?: string; fullPath?: string; byteLength?: number; error?: string }>;
+  listProjectFiles?: () => Promise<{
+    ok: boolean;
+    projectsDir: string;
+    files: DesktopSavedProjectItem[];
+    error?: string;
+  }>;
+  loadProjectFile?: (
+    fileName: string
+  ) => Promise<{ ok: boolean; fileName?: string; jsonContent?: string; error?: string }>;
+}
+
+function getQuantuneDesktopBridge(): QuantuneWindowDesktopBridge | null {
+  if (typeof window === 'undefined') return null;
+  const candidate = (window as unknown as { quantuneDesktop?: QuantuneWindowDesktopBridge }).quantuneDesktop;
+  return candidate && candidate.isDesktop ? candidate : null;
+}
 
 const HISTORY_STORAGE_KEY = 'quantune_project_history_v1';
 const SETTINGS_STORAGE_KEY = 'quantune_engine_settings_v1';
@@ -304,9 +340,43 @@ export default function App() {
     checked: false,
     ffmpeg: false,
     ffprobe: false,
-    encoders: { pcm24: false, pcm16: false, mp3: false, flac: false },
+    encoders: { pcm24: false, pcm16: false, mp3: false, flac: false, aac: false },
     platform: 'linux',
   });
+  const [desktopRuntime, setDesktopRuntime] = useState<DesktopRuntimeUiInfo | null>(null);
+  const [desktopProjects, setDesktopProjects] = useState<DesktopSavedProjectItem[]>([]);
+  const [projectStatusMessage, setProjectStatusMessage] = useState<string | null>(null);
+
+  const refreshDesktopProjects = useCallback(async () => {
+    const bridge = getQuantuneDesktopBridge();
+    if (!bridge?.listProjectFiles) return;
+    try {
+      const res = await bridge.listProjectFiles();
+      if (res.ok && Array.isArray(res.files)) {
+        setDesktopProjects(res.files);
+      }
+    } catch {
+      // ignore desktop bridge listing failure
+    }
+  }, []);
+
+  // Detect optional Electron desktop bridge (gracefully no-op in Web Browser)
+  useEffect(() => {
+    const bridge = getQuantuneDesktopBridge();
+    if (!bridge) return;
+    let active = true;
+    bridge
+      .getRuntimeInfo()
+      .then((info) => {
+        if (!active || !info) return;
+        setDesktopRuntime(info);
+      })
+      .catch(() => {});
+    void refreshDesktopProjects();
+    return () => {
+      active = false;
+    };
+  }, [refreshDesktopProjects]);
 
   // Query local backend FFmpeg/FFprobe encoder readiness on startup
   useEffect(() => {
@@ -318,7 +388,7 @@ export default function App() {
           data: {
             ffmpeg?: boolean;
             ffprobe?: boolean;
-            encoders?: { pcm24?: boolean; pcm16?: boolean; mp3?: boolean; flac?: boolean };
+            encoders?: { pcm24?: boolean; pcm16?: boolean; mp3?: boolean; flac?: boolean; aac?: boolean };
             platform?: string;
           } | null
         ) => {
@@ -332,6 +402,7 @@ export default function App() {
               pcm16: Boolean(data.encoders?.pcm16),
               mp3: Boolean(data.encoders?.mp3),
               flac: Boolean(data.encoders?.flac),
+              aac: Boolean(data.encoders?.aac),
             },
             platform: data.platform || 'linux',
           });
@@ -634,6 +705,12 @@ export default function App() {
     };
 
     try {
+      // Honor explicit user opt-in when user enables 'resonance-removal' in RepairView (remains OFF by default!)
+      const effectiveDisabledRepairModules = new Set(disabledRepairModules);
+      if (!effectiveDisabledRepairModules.has('resonance-removal')) {
+        effectiveDisabledRepairModules.add('__approve-auto-resonance__');
+      }
+
       const result = await runOneClickPipeline({
         runId,
         fileName,
@@ -643,7 +720,7 @@ export default function App() {
         sourceFile,
         sourceFileSha256: sourceFileSha256 ?? undefined,
         settings,
-        disabledRepairModules,
+        disabledRepairModules: effectiveDisabledRepairModules,
         mixingControls,
         masteringControls,
         stems,
@@ -740,6 +817,141 @@ export default function App() {
       }
     }
   };
+
+  const applyParsedProjectJson = useCallback(
+    (rawJson: string, originLabel: string) => {
+      const parsed = parseQuantuneProjectJson(rawJson);
+      if (!parsed.ok) {
+        setProjectStatusMessage(`Proje açılamadı: ${parsed.error}`);
+        pushNotification('error', 'Proje Dosyası Geçersiz', parsed.error);
+        return;
+      }
+      const proj = parsed.project;
+      setSettings(proj.settings);
+      setMixingControls(proj.mixingControls);
+      setMasteringControls(proj.masteringControls);
+      setDisabledRepairModules(new Set(proj.disabledRepairModules));
+
+      const trackHint = proj.track
+        ? `Kaynak referansı: ${proj.track.fileName} (SHA-256: ${proj.track.sourceSha256.slice(0, 12)}…). Aynı ses dosyasını yükleyip ANALYZE & IMPROVE çalıştırabilirsiniz.`
+        : 'Tüm motor ayarları, Mixing/Mastering kontrol rafı ve Repair tercihleri yüklendi.';
+
+      setProjectStatusMessage(`"${proj.projectName}" projesi (${originLabel}) geri yüklendi. ${trackHint}`);
+      pushNotification('success', `Proje Geri Yüklendi: ${proj.projectName}`, trackHint);
+    },
+    [pushNotification]
+  );
+
+  const handleSaveProject = useCallback(async () => {
+    const projectFile = buildQuantuneProjectFile({
+      projectName: fileName ? fileName.replace(/\.[^/.]+$/, '') : 'Quantune_Studio_Project',
+      settings,
+      disabledRepairModules,
+      mixingControls,
+      masteringControls,
+      session,
+      sourceMeta:
+        sourceBuffer && fileName && sourceSha256
+          ? {
+              fileName,
+              sourceFormat,
+              sourceSha256,
+              sourceFileSha256: sourceFileSha256 ?? undefined,
+              sampleRate: sourceBuffer.sampleRate,
+              durationSec: sourceBuffer.duration,
+            }
+          : null,
+      historyCount: history.length,
+    });
+    const jsonContent = serializeQuantuneProjectFile(projectFile);
+    const outFileName = buildSafeProjectFileName(projectFile.projectName);
+
+    const bridge = getQuantuneDesktopBridge();
+    if (bridge?.saveProjectFile) {
+      const saved = await bridge.saveProjectFile({ fileName: outFileName, jsonContent });
+      if (saved.ok) {
+        setProjectStatusMessage(`Proje masaüstü klasörüne kaydedildi: ${saved.fullPath || outFileName}`);
+        pushNotification('success', 'Proje Masaüstüne Kaydedildi', saved.fullPath || outFileName);
+        await refreshDesktopProjects();
+        return;
+      }
+      pushNotification('warning', 'Masaüstü kaydı başarısız, tarayıcı indirmesi deneniyor', saved.error);
+    }
+
+    const blob = new Blob([jsonContent], { type: 'application/json;charset=utf-8' });
+    triggerBlobDownload(blob, outFileName);
+    setProjectStatusMessage(`Proje dosyası indirildi: ${outFileName}`);
+    pushNotification('success', 'Proje Dosyası Kaydedildi', outFileName);
+  }, [
+    fileName,
+    settings,
+    disabledRepairModules,
+    mixingControls,
+    masteringControls,
+    session,
+    sourceBuffer,
+    sourceFormat,
+    sourceSha256,
+    sourceFileSha256,
+    history.length,
+    pushNotification,
+    refreshDesktopProjects,
+  ]);
+
+  const handleOpenProjectFile = useCallback(
+    async (file: File) => {
+      try {
+        const text = await file.text();
+        applyParsedProjectJson(text, file.name);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Dosya okunamadı.';
+        setProjectStatusMessage(`Proje okuma hatası: ${msg}`);
+        pushNotification('error', 'Proje Okuma Hatası', msg);
+      }
+    },
+    [applyParsedProjectJson, pushNotification]
+  );
+
+  const handleLoadDesktopProject = useCallback(
+    async (targetFileName: string) => {
+      const bridge = getQuantuneDesktopBridge();
+      if (!bridge?.loadProjectFile) return;
+      const res = await bridge.loadProjectFile(targetFileName);
+      if (!res.ok || !res.jsonContent) {
+        const msg = res.error || 'Proje dosyası açılamadı.';
+        setProjectStatusMessage(`Masaüstü proje hatası: ${msg}`);
+        pushNotification('error', 'Masaüstü Proje Açılamadı', msg);
+        return;
+      }
+      applyParsedProjectJson(res.jsonContent, targetFileName);
+    },
+    [applyParsedProjectJson, pushNotification]
+  );
+
+  const handleOpenDesktopProjectsFolder = useCallback(async () => {
+    const bridge = getQuantuneDesktopBridge();
+    if (!bridge?.openProjectsFolder) return;
+    const res = await bridge.openProjectsFolder();
+    if (!res.ok) {
+      pushNotification('error', 'Proje Klasörü Açılamadı', res.error || res.path);
+    }
+  }, [pushNotification]);
+
+  const handleRestoreHistoryRecord = useCallback(
+    (record: ProjectHistoryRecord) => {
+      const restored = extractRestorableSettingsFromHistory(record, settings);
+      setSettings(restored);
+      setProjectStatusMessage(
+        `"${record.fileName}" (${record.runId || record.id}) oturumunun motor ayarları geri yüklendi.`
+      );
+      pushNotification(
+        'success',
+        'Oturum Ayarları Geri Yüklendi',
+        `${record.fileName} · Profil: ${restored.processingProfile === 'balanced-studio' ? 'Balanced / Studio' : 'Natural / Transparent'} · ${restored.exportSampleRate} Hz`
+      );
+    },
+    [settings, pushNotification]
+  );
 
   const handleTogglePlay = useCallback(async () => {
     if (!playerRef.current || !sourceBuffer) return;
@@ -1784,6 +1996,13 @@ export default function App() {
               history={history}
               onDeleteRecord={(id) => setHistory((prev) => prev.filter((r) => r.id !== id))}
               onClearHistory={() => setHistory([])}
+              onSaveProject={() => void handleSaveProject()}
+              onOpenProjectFile={(f) => void handleOpenProjectFile(f)}
+              onRestoreHistoryRecord={handleRestoreHistoryRecord}
+              projectStatusMessage={projectStatusMessage}
+              desktopProjects={desktopProjects}
+              onLoadDesktopProject={desktopRuntime ? (name) => void handleLoadDesktopProject(name) : undefined}
+              onOpenDesktopProjectsFolder={desktopRuntime ? () => void handleOpenDesktopProjectsFolder() : undefined}
             />
           )}
 
@@ -1795,6 +2014,8 @@ export default function App() {
                 setSettings(DEFAULT_SETTINGS);
                 pushNotification('info', 'Motor ayarları varsayılanlara sıfırlandı');
               }}
+              desktopRuntime={desktopRuntime}
+              onOpenDesktopProjectsFolder={desktopRuntime ? () => void handleOpenDesktopProjectsFolder() : undefined}
             />
           )}
         </main>

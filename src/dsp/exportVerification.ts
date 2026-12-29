@@ -1,13 +1,13 @@
 import { isPipelineCancelledError, PipelineCancelledError } from './runtimeSafety';
 import type { AnalysisReport, BandDeltaRow, ProjectSession, StereoBuffer } from './types';
 
-export type ExportFormatId = 'wav24' | 'wav16' | 'mp3' | 'flac';
+export type ExportFormatId = 'wav24' | 'wav16' | 'mp3' | 'flac' | 'aac';
 
 export interface ExportFormatSpec {
   id: ExportFormatId;
   label: string;
   shortLabel: string;
-  extension: 'wav' | 'mp3' | 'flac';
+  extension: 'wav' | 'mp3' | 'flac' | 'm4a';
   mimeType: string;
   lossless: boolean;
   bitDepthLabel: string;
@@ -37,13 +37,13 @@ export const EXPORT_FORMAT_SPECS: Record<ExportFormatId, ExportFormatSpec> = {
   },
   wav16: {
     id: 'wav16',
-    label: 'CD / Dağıtım WAV (16-bit PCM)',
+    label: 'CD / Dağıtım WAV (16-bit TPDF Dither)',
     shortLabel: 'WAV 16-bit',
     extension: 'wav',
     mimeType: 'audio/wav',
     lossless: true,
-    bitDepthLabel: '16-bit PCM',
-    description: 'Standart 16-bit PCM uyumluluğu. FFmpeg ile kodlanır, yeniden açılır ve bağımsız QC ile doğrulanır.',
+    bitDepthLabel: '16-bit TPDF PCM',
+    description: 'Triangular (TPDF) dither ile 16-bit CD/dağıtım PCM. FFmpeg ile kodlanır, yeniden açılır ve bağımsız QC ile doğrulanır.',
     maxLufsDeltaLu: 0.4,
     maxTruePeakDeltaDb: 0.3,
     maxTruePeakCeilingDbtp: -1.2,
@@ -74,6 +74,21 @@ export const EXPORT_FORMAT_SPECS: Record<ExportFormatId, ExportFormatSpec> = {
     lossless: false,
     bitDepthLabel: '320 kbps LAME',
     description: 'Yerel FFmpeg libmp3lame 320 kbps çıktı; oluşturulan .mp3 dosyası yeniden açılıp inter-sample True Peak ve QC ile doğrulanır.',
+    maxLufsDeltaLu: 0.6,
+    maxTruePeakDeltaDb: 0.85,
+    maxTruePeakCeilingDbtp: -0.5,
+    maxClippedSamples: 0,
+    maxPhaseDrop: 0.03,
+  },
+  aac: {
+    id: 'aac',
+    label: 'AAC / M4A (256 kbps Streaming)',
+    shortLabel: 'AAC 256k',
+    extension: 'm4a',
+    mimeType: 'audio/mp4',
+    lossless: false,
+    bitDepthLabel: '256 kbps AAC-LC',
+    description: 'Apple Music ve modern dijital yayın standardı 256 kbps AAC (.m4a); dosya diskten yeniden açılıp True Peak ve QC ile doğrulanır.',
     maxLufsDeltaLu: 0.6,
     maxTruePeakDeltaDb: 0.85,
     maxTruePeakCeilingDbtp: -0.5,
@@ -312,6 +327,8 @@ export function buildVerifiedExportFileName(params: {
       return `${stem}_QUANTUNE_${stamp}_${safeRun}_${shortSha}_24bit_${srTag}.flac`;
     case 'mp3':
       return `${stem}_QUANTUNE_${stamp}_${safeRun}_${shortSha}_320kbps_${srTag}.mp3`;
+    case 'aac':
+      return `${stem}_QUANTUNE_${stamp}_${safeRun}_${shortSha}_256kbps_${srTag}.m4a`;
   }
 }
 

@@ -1,5 +1,9 @@
 import { clamp } from './fft';
-import { getMasteringProfile, MASTERING_QUALITY_POLICY } from './masteringProfiles';
+import {
+  getMasteringProfile,
+  MASTERING_QUALITY_POLICY,
+  resolveProcessingProfile,
+} from './masteringProfiles';
 import type {
   AnalysisReport,
   DecisionDspOverrides,
@@ -29,13 +33,20 @@ export function buildMasteringDecisionPlan(
   const effectiveGenre: GenreId =
     settings.genreOverride === 'auto' ? analysis.genre : settings.genreOverride;
   const profile = getMasteringProfile(effectiveGenre);
+  const processingProfileSpec = resolveProcessingProfile(settings.processingProfile);
   const tuning = profile.adaptive;
   const intel = analysis.intelligence;
   const b8 = analysis.bands8;
 
-  // Conservative scaling when uncertain dimensions exist or user increases character preservation
+  // Conservative scaling when uncertain dimensions exist, Natural/Transparent profile is active, or user increases character preservation
   const uncertainPenalty = intel && intel.uncertainDimensions.length > 0 ? 0.78 : 1.0;
-  const adapt = clamp((1.1 - settings.preserveCharacterWeight * 0.65) * uncertainPenalty, 0.28, 0.85);
+  const adapt = clamp(
+    (1.1 - settings.preserveCharacterWeight * 0.65) *
+      processingProfileSpec.adaptationScale *
+      uncertainPenalty,
+    0.25,
+    0.88
+  );
 
   // --- Key measured acoustic deviations ---
   const mudExcess = Number((b8.lowMid250_500 - b8.mid500_2k).toFixed(2));
@@ -258,11 +269,15 @@ export function buildMasteringDecisionPlan(
   } else if (analysis.integratedLufs > -12.8) {
     adaptiveTargetLufs = Number(analysis.integratedLufs.toFixed(1));
   }
+  const profileGrCap = Math.min(
+    MASTERING_QUALITY_POLICY.maxLimiterGainReductionDb,
+    processingProfileSpec.maxLimiterGrCapDb
+  );
   const maxGrDb = Number(
     clamp(
-      MASTERING_QUALITY_POLICY.maxLimiterGainReductionDb + 0.25 - settings.preserveCharacterWeight * 0.55,
+      profileGrCap + 0.25 - settings.preserveCharacterWeight * 0.55,
       0.55,
-      MASTERING_QUALITY_POLICY.maxLimiterGainReductionDb
+      profileGrCap
     ).toFixed(2)
   );
   const limiterNeeded =
@@ -580,6 +595,7 @@ export function buildMasteringDecisionPlan(
 
   const fingerprint = [
     effectiveGenre.toUpperCase(),
+    processingProfileSpec.id === 'balanced-studio' ? 'PROF[BAL]' : 'PROF[NAT]',
     `EQ[${signed(subGainDb, 2)}/${signed(kickGainDb, 2)}/${signed(lowMidGainDb, 2)}/${signed(presenceGainDb, 2)}/${signed(airGainDb, 2)}]`,
     deEsser.enabled ? `DEESS[${deEsser.centerHz}Hz,-${deEsser.maxCutDb}]` : 'DEESS[OFF]',
     kickBassBalance.enabled ? `KB[${signed(subAdjDb, 2)}/${signed(kickAdjDb, 2)}]` : 'KB[OFF]',
@@ -588,7 +604,7 @@ export function buildMasteringDecisionPlan(
     `LIM[${limiter.enabled ? `${limiter.targetLufs}/${limiter.ceilingDbtp}` : 'OFF'}]`,
   ].join('·');
 
-  const summary = `${analysis.genreLabel} (${intel?.subgenre ?? 'Standart'}) için ${activePlanCount} hedefli modül aktif, ${bypassPlanCount} gereksiz modül bypass edildi · Hedef ${limiter.targetLufs.toFixed(1)} LUFS / ${limiter.ceilingDbtp.toFixed(1)} dBTP · Karakter Riski: ${characterRiskLevel}.`;
+  const summary = `${analysis.genreLabel} (${intel?.subgenre ?? 'Standart'}) · Profil: ${processingProfileSpec.name} · ${activePlanCount} hedefli modül aktif, ${bypassPlanCount} gereksiz modül bypass edildi · Hedef ${limiter.targetLufs.toFixed(1)} LUFS / ${limiter.ceilingDbtp.toFixed(1)} dBTP · Karakter Riski: ${characterRiskLevel}.`;
 
   return {
     planId: `plan_${Date.now().toString(36)}_${Math.abs(Math.round(analysis.integratedLufs * 100 + analysis.spectralCentroidHz)).toString(36)}`,

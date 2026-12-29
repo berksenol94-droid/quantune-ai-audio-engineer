@@ -105,6 +105,7 @@ export function createHistoryRecordFromSession(
       preserveCharacterWeight: settings.preserveCharacterWeight,
       loudnessMatchedAB: settings.loudnessMatchedAB,
       genreOverride: settings.genreOverride,
+      processingProfile: settings.processingProfile ?? 'natural-transparent',
     },
     exports: [],
     createdAt: session.createdAt,
@@ -210,7 +211,7 @@ export function buildSessionReportJson(
     reportVersion: 'quantune-engineering-report-v5',
     generatedAt: new Date().toISOString(),
     sourceOrigin,
-    windows11ExeVerification: 'DOĞRULANMADI (Web/Linux çalışma ortamı — yalnızca Python/PySide6 kaynak paketi)',
+    windows11ExeVerification: 'DOĞRULANMADI (Web/Linux çalışma ortamı — Electron Windows 11 .exe derlemesi Windows üzerinde henüz doğrulanmadı)',
     track: {
       fileName: session.fileName,
       runId: session.runId,
@@ -258,6 +259,7 @@ export function buildSessionReportJson(
       preserveCharacterWeight: settings.preserveCharacterWeight,
       loudnessMatchedAB: settings.loudnessMatchedAB,
       genreOverride: settings.genreOverride,
+      processingProfile: settings.processingProfile ?? 'natural-transparent',
     },
     qc: {
       approved: session.qcReport.approved,
@@ -317,7 +319,8 @@ export function buildSessionReportMarkdown(
     `- **Run ID:** \`${session.runId}\``,
     `- **Tür Profili:** ${session.masteringProfile.name} (${b.bpm} BPM · ${b.musicalKey})`,
     `- **QC Kararı:** **${session.qcReport.overallStatus}** (${session.qcReport.approved ? 'ONAYLI' : 'ENGELLENDİ'})`,
-    `- **Windows 11 .EXE Durumu:** DOĞRULANMADI (Web/Linux çalışma ortamı — yalnızca Python/PySide6 kaynak paketi)`,
+    `- **İşlem Profili:** ${(settings.processingProfile ?? 'natural-transparent') === 'balanced-studio' ? 'Balanced / Studio (#2)' : 'Natural / Transparent (#1)'}`,
+    `- **Windows 11 .EXE Durumu:** DOĞRULANMADI (Web/Linux çalışma ortamı — Electron Windows 11 .exe derlemesi Windows üzerinde henüz doğrulanmadı)`,
     ``,
     `## 1. SHA-256 Bütünlük Kayıtları`,
     `- **Kaynak Bütünlüğü:** ${session.sourceIntegrityVerified ? 'PASS (0 Değişiklik)' : 'FAIL'}`,
@@ -363,7 +366,7 @@ export function buildSessionReportMarkdown(
       : [`- Bu oturumda henüz harici format (WAV 16/24, MP3 320k, FLAC) indirmesi doğrulanmadı.`]),
     ``,
     `## 6. Oturum Ayarları`,
-    `- Export Örnekleme Hızı: ${settings.exportSampleRate} Hz · Katı QC Rollback: ${settings.strictQcRollback ? 'Açık' : 'Kapalı'} · Referans Eşleme: ${settings.referenceMatchEnabled ? 'Açık' : 'Kapalı'} · Eşit Sesli A/B: ${settings.loudnessMatchedAB ? 'Açık' : 'Kapalı'}`,
+    `- İşlem Profili: ${(settings.processingProfile ?? 'natural-transparent') === 'balanced-studio' ? 'Balanced / Studio' : 'Natural / Transparent'} · Karakter Koruma: %${Math.round(settings.preserveCharacterWeight * 100)} · Export Örnekleme Hızı: ${settings.exportSampleRate} Hz · Katı QC Rollback: ${settings.strictQcRollback ? 'Açık' : 'Kapalı'} · Referans Eşleme: ${settings.referenceMatchEnabled ? 'Açık' : 'Kapalı'} · Eşit Sesli A/B: ${settings.loudnessMatchedAB ? 'Açık' : 'Kapalı'}`,
   ];
 
   return lines.join('\n');

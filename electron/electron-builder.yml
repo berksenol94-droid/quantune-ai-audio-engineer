@@ -1,0 +1,54 @@
+appId: com.quantune.audioengineer.desktop
+productName: QUANTUNE AI Audio Engineer
+copyright: Copyright (c) QUANTUNE AI Audio Engineer
+asar: true
+compression: normal
+
+directories:
+  output: release-desktop
+  buildResources: electron/resources
+
+files:
+  - dist/**/*
+  - dist-electron/**/*
+  - dist-server/**/*
+  - package.json
+  - "!node_modules/**/*"
+  - "!quantune-desktop-win11/**/*"
+  - "!public/releases/**/*"
+  - "!src/**/*"
+  - "!test-audio/**/*"
+
+extraMetadata:
+  main: dist-electron/main.cjs
+
+extraResources:
+  - from: electron/resources/bin
+    to: bin
+    filter:
+      - "ffmpeg.exe"
+      - "ffprobe.exe"
+      - "LICENSE*"
+      - "README.md"
+
+win:
+  target:
+    - target: nsis
+      arch:
+        - x64
+    - target: portable
+      arch:
+        - x64
+  artifactName: "QUANTUNE_AI_Audio_Engineer_Desktop_${version}_${arch}_${target}.${ext}"
+  requestedExecutionLevel: asInvoker
+
+nsis:
+  oneClick: false
+  perMachine: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: QUANTUNE AI Audio Engineer
+  deleteAppDataOnUninstall: false
+  runAfterFinish: true
+  uninstallDisplayName: QUANTUNE AI Audio Engineer

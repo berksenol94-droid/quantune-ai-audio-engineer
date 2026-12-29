@@ -422,7 +422,8 @@ export class DualABAudioPlayer {
       Boolean(this.refAudioBuf),
       this.loudnessMatched,
       this.processedCompensationDb,
-      this.referenceCompensationDb
+      this.referenceCompensationDb,
+      this.originalCompensationDb
     );
     this.mode = matrix.activeMode;
 

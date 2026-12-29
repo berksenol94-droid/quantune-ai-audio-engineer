@@ -506,12 +506,15 @@ export interface PipelineStep {
   errorInfo?: StepErrorInfo;
 }
 
+export type ProcessingProfileId = 'natural-transparent' | 'balanced-studio';
+
 export interface EngineSettings {
   chunkSizeFrames: 16384 | 32768 | 65536;
   fastPreScanMode: boolean;
   strictQcRollback: boolean;
   preserveCharacterWeight: number; // 0.3..0.9
   genreOverride: GenreId | 'auto';
+  processingProfile?: ProcessingProfileId;
   referenceMatchEnabled: boolean;
   referenceStrengthPct: number; // 20..80
   loudnessMatchedAB: boolean;
@@ -552,7 +555,7 @@ export interface ProjectSession {
 }
 
 export interface ProjectHistoryExportEntry {
-  format: 'wav24' | 'wav16' | 'mp3' | 'flac';
+  format: 'wav24' | 'wav16' | 'mp3' | 'flac' | 'aac';
   fileName: string;
   sha256: string;
   byteLength: number;
@@ -602,6 +605,7 @@ export interface ProjectHistoryRecord {
     preserveCharacterWeight: number;
     loudnessMatchedAB: boolean;
     genreOverride: GenreId | 'auto';
+    processingProfile?: ProcessingProfileId;
   };
   exports?: ProjectHistoryExportEntry[];
   createdAt: string;

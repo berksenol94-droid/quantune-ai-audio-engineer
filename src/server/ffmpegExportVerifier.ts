@@ -1,4 +1,4 @@
-import { spawn, spawnSync } from 'node:child_process';
+import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -16,29 +16,88 @@ import { computeEightBandDeltas } from '../dsp/qualityControlEngine';
 import { PipelineCancelledError, throwIfAborted } from '../dsp/runtimeSafety';
 import { decodeWavBytes } from '../dsp/wavCodec';
 
+export interface ResolvedFfmpegBinaryPaths {
+  ffmpegPath: string;
+  ffprobePath: string;
+  source: 'env' | 'path';
+}
+
 export interface ServerFfmpegCapabilities {
   ffmpegAvailable: boolean;
   ffprobeAvailable: boolean;
+  binarySource: 'env' | 'path';
+  ffmpegPath: string;
+  ffprobePath: string;
   encoders: {
     pcm24: boolean;
     pcm16: boolean;
     mp3: boolean;
     flac: boolean;
+    aac: boolean;
+  };
+}
+
+function sanitizeBinaryOverride(raw: string | undefined): string | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.includes('\0')) return null;
+  return trimmed;
+}
+
+export function resolveFfmpegBinaryPaths(
+  env: NodeJS.ProcessEnv = process.env
+): ResolvedFfmpegBinaryPaths {
+  const envFfmpeg = sanitizeBinaryOverride(env.QUANTUNE_FFMPEG_PATH);
+  const envFfprobe = sanitizeBinaryOverride(env.QUANTUNE_FFPROBE_PATH);
+  return {
+    ffmpegPath: envFfmpeg ?? 'ffmpeg',
+    ffprobePath: envFfprobe ?? 'ffprobe',
+    source: envFfmpeg || envFfprobe ? 'env' : 'path',
   };
 }
 
 let cachedCaps: ServerFfmpegCapabilities | null = null;
+let cachedCapsKey = '';
+const activeChildProcesses = new Set<ChildProcess>();
 
-export function detectServerFfmpegCapabilities(): ServerFfmpegCapabilities {
-  if (cachedCaps) return cachedCaps;
-  const ffmpegAvailable = spawnSync('ffmpeg', ['-version'], { stdio: 'ignore' }).status === 0;
-  const ffprobeAvailable = spawnSync('ffprobe', ['-version'], { stdio: 'ignore' }).status === 0;
+export function resetFfmpegCapabilitiesCache(): void {
+  cachedCaps = null;
+  cachedCapsKey = '';
+}
+
+export function terminateActiveFfmpegProcesses(): number {
+  let terminated = 0;
+  for (const proc of activeChildProcesses) {
+    try {
+      if (!proc.killed) {
+        proc.kill('SIGTERM');
+        terminated++;
+      }
+    } catch {
+      // ignore already exited child process
+    }
+  }
+  return terminated;
+}
+
+export function detectServerFfmpegCapabilities(
+  env: NodeJS.ProcessEnv = process.env
+): ServerFfmpegCapabilities {
+  const resolved = resolveFfmpegBinaryPaths(env);
+  const cacheKey = `${resolved.ffmpegPath}\0${resolved.ffprobePath}`;
+  if (cachedCaps && cachedCapsKey === cacheKey) return cachedCaps;
+
+  const ffmpegAvailable =
+    spawnSync(resolved.ffmpegPath, ['-version'], { stdio: 'ignore', shell: false }).status === 0;
+  const ffprobeAvailable =
+    spawnSync(resolved.ffprobePath, ['-version'], { stdio: 'ignore', shell: false }).status === 0;
 
   let encOut = '';
   if (ffmpegAvailable) {
-    const res = spawnSync('ffmpeg', ['-hide_banner', '-encoders'], {
+    const res = spawnSync(resolved.ffmpegPath, ['-hide_banner', '-encoders'], {
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'ignore'],
+      shell: false,
     });
     encOut = res.stdout || '';
   }
@@ -46,13 +105,18 @@ export function detectServerFfmpegCapabilities(): ServerFfmpegCapabilities {
   cachedCaps = {
     ffmpegAvailable,
     ffprobeAvailable,
+    binarySource: resolved.source,
+    ffmpegPath: resolved.ffmpegPath,
+    ffprobePath: resolved.ffprobePath,
     encoders: {
       pcm24: encOut.includes('pcm_s24le'),
       pcm16: encOut.includes('pcm_s16le'),
       mp3: encOut.includes('libmp3lame'),
       flac: /\bflac\b/.test(encOut),
+      aac: /\baac\b/.test(encOut),
     },
   };
+  cachedCapsKey = cacheKey;
   return cachedCaps;
 }
 
@@ -71,12 +135,14 @@ function runBinary(
       stdio: ['ignore', 'pipe', 'pipe'],
       shell: false,
     });
+    activeChildProcesses.add(proc);
     let stdout = '';
     let stderr = '';
     let settled = false;
     let killTimer: ReturnType<typeof setTimeout> | null = null;
 
     const cleanupListeners = () => {
+      activeChildProcesses.delete(proc);
       if (killTimer) {
         clearTimeout(killTimer);
         killTimer = null;
@@ -156,8 +222,9 @@ interface FfprobeSummary {
 }
 
 async function probeExportedFile(filePath: string, signal?: AbortSignal): Promise<FfprobeSummary> {
+  const { ffprobePath } = resolveFfmpegBinaryPaths();
   const { stdout } = await runBinary(
-    'ffprobe',
+    ffprobePath,
     [
       '-v',
       'error',
@@ -210,7 +277,9 @@ function buildConfinedTempPath(baseDir: string, fileName: string): string {
 }
 
 export interface RealFormatExportAndVerifyParams {
-  inputWavBytes: Buffer | Uint8Array;
+  inputWavBytes?: Buffer | Uint8Array;
+  /** Optional pre-streamed temp WAV file path on disk (avoids double RAM buffering on 8 GB systems). */
+  inputWavPath?: string;
   format: ExportFormatId;
   sampleRate: 44100 | 48000;
   runId: string;
@@ -225,8 +294,8 @@ export interface RealFormatExportAndVerifyOutput {
 }
 
 /**
- * Generates a real WAV (24-bit / 16-bit), MP3 (320 kbps CBR), or FLAC (24-bit) file on disk
- * via local FFmpeg, fsyncs & closes it, re-opens the actual output file, probes metadata via
+ * Generates a real WAV (24-bit / 16-bit TPDF), MP3 (320 kbps CBR), FLAC (24-bit), or AAC/M4A (256 kbps)
+ * file on disk via local FFmpeg, fsyncs & closes it, re-opens the actual output file, probes metadata via
  * ffprobe, decodes the exported file back to PCM, runs independent acoustic measurement via
  * `analyzeAudioBuffer`, and enforces the hard QC gate before releasing any bytes.
  */
@@ -248,36 +317,55 @@ export async function generateAndVerifyRealExportFile(
   if (params.format === 'flac' && !caps.encoders.flac) {
     throw new Error('FFmpeg flac kodlayıcısı bulunamadı.');
   }
+  if (params.format === 'aac' && !caps.encoders.aac) {
+    throw new Error('FFmpeg aac kodlayıcısı bulunamadı.');
+  }
 
-  const inputBuf = Buffer.isBuffer(params.inputWavBytes)
-    ? params.inputWavBytes
-    : Buffer.from(params.inputWavBytes.buffer, params.inputWavBytes.byteOffset, params.inputWavBytes.byteLength);
-  if (inputBuf.length < 44) {
+  const usesExternalInputPath = Boolean(params.inputWavPath);
+  const inputBuf =
+    !usesExternalInputPath && params.inputWavBytes
+      ? Buffer.isBuffer(params.inputWavBytes)
+        ? params.inputWavBytes
+        : Buffer.from(
+            params.inputWavBytes.buffer,
+            params.inputWavBytes.byteOffset,
+            params.inputWavBytes.byteLength
+          )
+      : null;
+
+  if (!usesExternalInputPath && (!inputBuf || inputBuf.length < 44)) {
     throw new Error('Geçersiz kaynak WAV verisi (< 44 bayt).');
   }
 
   const safeRunId = params.runId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 48) || 'run';
   const token = crypto.randomBytes(8).toString('hex');
   const tmpDir = os.tmpdir();
-  const inputPath = buildConfinedTempPath(tmpDir, `quantune_in_${safeRunId}_${token}.wav`);
+  const inputPath = usesExternalInputPath
+    ? params.inputWavPath!
+    : buildConfinedTempPath(tmpDir, `quantune_in_${safeRunId}_${token}.wav`);
   const outputPath = buildConfinedTempPath(tmpDir, `quantune_out_${safeRunId}_${token}.${spec.extension}`);
   const reopenedWavPath = buildConfinedTempPath(tmpDir, `quantune_reopen_${safeRunId}_${token}.wav`);
 
   try {
     throwIfAborted(params.signal, 'Dışa aktarım');
-    // 1. Write master WAV input cleanly to temp workspace
-    const inFh = await fs.promises.open(inputPath, 'w');
-    try {
-      await inFh.writeFile(inputBuf);
-      await inFh.sync();
-    } finally {
-      await inFh.close();
+    if (!usesExternalInputPath && inputBuf) {
+      // 1. Write master WAV input cleanly to temp workspace
+      const inFh = await fs.promises.open(inputPath, 'w');
+      try {
+        await inFh.writeFile(inputBuf);
+        await inFh.sync();
+      } finally {
+        await inFh.close();
+      }
     }
 
     // Determine baseline pre-export measurements (use provided or measure input directly)
     let baselinePreExport = params.preExportMetrics;
     if (!baselinePreExport) {
-      const decodedIn = decodeWavBytes(new Uint8Array(inputBuf));
+      const sourceBytes = inputBuf ?? (await fs.promises.readFile(inputPath));
+      const decodedIn = decodeWavBytes(
+        new Uint8Array(sourceBytes.buffer, sourceBytes.byteOffset, sourceBytes.byteLength)
+      );
       const inAnalysis = analyzeAudioBuffer(decodedIn.buffer, { fastMode: false });
       baselinePreExport = {
         integratedLufs: inAnalysis.integratedLufs,
@@ -296,7 +384,21 @@ export async function generateAndVerifyRealExportFile(
     if (params.format === 'wav24') {
       encodeArgs = ['-y', '-i', inputPath, '-ac', '2', '-ar', srStr, '-codec:a', 'pcm_s24le', outputPath];
     } else if (params.format === 'wav16') {
-      encodeArgs = ['-y', '-i', inputPath, '-ac', '2', '-ar', srStr, '-codec:a', 'pcm_s16le', outputPath];
+      // Studio-grade 24->16-bit conversion with Triangular PDF (TPDF) dithering to prevent quantization distortion
+      encodeArgs = [
+        '-y',
+        '-i',
+        inputPath,
+        '-ac',
+        '2',
+        '-af',
+        `aresample=${srStr}:dither_method=triangular`,
+        '-ar',
+        srStr,
+        '-codec:a',
+        'pcm_s16le',
+        outputPath,
+      ];
     } else if (params.format === 'flac') {
       encodeArgs = [
         '-y',
@@ -314,6 +416,24 @@ export async function generateAndVerifyRealExportFile(
         '24',
         '-compression_level',
         '5',
+        outputPath,
+      ];
+    } else if (params.format === 'aac') {
+      // AAC-LC 256 kbps in M4A container with faststart moov atom
+      encodeArgs = [
+        '-y',
+        '-i',
+        inputPath,
+        '-ac',
+        '2',
+        '-ar',
+        srStr,
+        '-codec:a',
+        'aac',
+        '-b:a',
+        '256k',
+        '-movflags',
+        '+faststart',
         outputPath,
       ];
     } else {
@@ -337,7 +457,8 @@ export async function generateAndVerifyRealExportFile(
     }
 
     throwIfAborted(params.signal, 'FFmpeg kodlama');
-    await runBinary('ffmpeg', encodeArgs, params.signal);
+    const { ffmpegPath } = resolveFfmpegBinaryPaths();
+    await runBinary(ffmpegPath, encodeArgs, params.signal);
 
     // Explicitly fsync the written output file before re-opening
     const outSyncFh = await fs.promises.open(outputPath, 'r+');
@@ -372,7 +493,7 @@ export async function generateAndVerifyRealExportFile(
       } else {
         // Decode actual MP3 or FLAC file from disk back to 24-bit PCM WAV so inter-sample peaks & lossy artifacts are truly measured
         await runBinary(
-          'ffmpeg',
+          ffmpegPath,
           [
             '-y',
             '-i',
@@ -463,7 +584,9 @@ export async function generateAndVerifyRealExportFile(
     const outputBytes = await fs.promises.readFile(outputPath);
     return { outputBytes, verification };
   } finally {
-    await fs.promises.unlink(inputPath).catch(() => {});
+    if (!usesExternalInputPath) {
+      await fs.promises.unlink(inputPath).catch(() => {});
+    }
     await fs.promises.unlink(outputPath).catch(() => {});
     await fs.promises.unlink(reopenedWavPath).catch(() => {});
   }

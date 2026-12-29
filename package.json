@@ -10,7 +10,7 @@
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
-    "test": "tsx --test src/dsp/dsp.test.ts src/dsp/integrity.test.ts src/dsp/transport.test.ts src/utils/signalChain.test.ts src/dsp/studioControls.test.ts src/dsp/visualizationData.test.ts src/dsp/stage5.test.ts src/dsp/stage6.test.ts",
+    "test": "tsx --test src/dsp/dsp.test.ts src/dsp/integrity.test.ts src/dsp/transport.test.ts src/utils/signalChain.test.ts src/dsp/studioControls.test.ts src/dsp/visualizationData.test.ts src/dsp/stage5.test.ts src/dsp/stage6.test.ts electron/desktop.test.ts src/dsp/auditRemediation.test.ts",
     "test:dsp": "tsx --test src/dsp/dsp.test.ts",
     "test:integrity": "tsx --test src/dsp/integrity.test.ts",
     "test:transport": "tsx --test src/dsp/transport.test.ts",
@@ -19,7 +19,12 @@
     "test:viz": "tsx --test src/dsp/visualizationData.test.ts",
     "test:stage5": "tsx --test src/dsp/stage5.test.ts",
     "test:stage6": "tsx --test src/dsp/stage6.test.ts",
-    "test:real": "tsx --test src/dsp/realFile.test.ts"
+    "test:electron": "tsx --test electron/desktop.test.ts",
+    "test:real": "tsx --test src/dsp/realFile.test.ts",
+    "electron:typecheck": "tsc -p electron/tsconfig.json --noEmit",
+    "electron:build": "npm run build && node electron/build-desktop.mjs",
+    "electron:start": "electron dist-electron/main.cjs",
+    "electron:pack:win": "npm run electron:build && electron-builder --config electron/electron-builder.yml --win"
   },
   "dependencies": {
     "@tailwindcss/vite": "^4.3.3",
@@ -32,14 +37,16 @@
     "dotenv": "^17.2.3"
   },
   "devDependencies": {
+    "@types/express": "^4.17.21",
     "@types/node": "^22.14.0",
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",
     "autoprefixer": "^10.4.21",
+    "electron": "^45.8.2",
+    "electron-builder": "^26.18.0",
     "esbuild": "^0.25.0",
     "tailwindcss": "^4.3.3",
     "tsx": "^4.21.0",
-    "typescript": "^7.0.2",
-    "@types/express": "^4.17.21"
+    "typescript": "^7.0.2"
   }
 }

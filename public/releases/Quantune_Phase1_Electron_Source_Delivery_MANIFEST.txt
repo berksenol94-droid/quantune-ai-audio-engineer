@@ -1,0 +1,25 @@
+# QUANTUNE AI Audio Engineer — Phase 1 Electron Source Delivery SHA-256 Manifest
+# Archive: Quantune_Phase1_Electron_Source_Delivery.zip
+# Archive Size: 74426 bytes
+# Archive SHA-256: 8989ef22234b9d1bf4e71edd470fc4b048f1228bdcb86b92733765294857912e
+
+8989ef22234b9d1bf4e71edd470fc4b048f1228bdcb86b92733765294857912e  Quantune_Phase1_Electron_Source_Delivery.zip
+
+# Contained Source Files (13 files: 5 modified + 8 new in electron/)
+df13cd2ca0e2348d6111742cf08cab0daec5e6aa4ca47779e53cdc491bcf4f8c  server.ts  (18259 bytes)
+0801f2a882206d7f081c82b2398054243061f5a7ba043c54e6eace1fadd6bb92  src/server/ffmpegExportVerifier.ts  (17281 bytes)
+139f8028c1b2886da645f475b9608a5499829d7b7b0c48d4544ba0312a761a85  package.json  (2104 bytes)
+9b2dd6afc1f6246d19df4c64e44c38626463144404198bb8e508a487871875ba  tsconfig.json  (612 bytes)
+fffac6aec133b5490b923edc51811ef2bb33dae8dd94b30ee4532768ed6dc5c4  bun.lock  (120752 bytes)
+ba96031d549689f2c2149ef57ffd431ab4efd9b23e5d63bb10c9502dd8b56b63  electron/build-desktop.mjs  (2100 bytes)
+b1e2a0496aae2fd644e0fff78f8e4b89bbe047fbaf4e58ef9a7eb21538e6f005  electron/desktop.test.ts  (12135 bytes)
+e48cfbe93bc095b68d2b6369d9725e216f9415193b23abf6f905947e6caa3856  electron/desktopRuntime.ts  (6712 bytes)
+59a700d2e3e13c36302ca62b8bb30e303786e5c964b32085be196d3bee546bb3  electron/electron-builder.yml  (1192 bytes)
+cd5ad6f7d4c0df3277d148c8947c5469ad55593144ef9666be6c25e2c292fea7  electron/main.ts  (8188 bytes)
+e39e2c87b34056a163beda7e32825c4d41af826249a5e3b51ab6f5b8b5219735  electron/preload.ts  (916 bytes)
+c88c6275ea673141ce34acae335df2145a160efcaa42e6b79ed9da06b798e574  electron/resources/bin/README.md  (889 bytes)
+5bb39a4153b4fa9e6cf5e4d9382389635a0d3faee12f3df616dcbeaa4ccc164e  electron/tsconfig.json  (320 bytes)
+
+# Contained Delivery Metadata Files (2 files)
+8377a1061308dbcdd3961f92bf2086266c9ce0d3b5d3accbf8c5200afcfd8e6a  PHASE1_SHA256_MANIFEST.txt  (1141 bytes)
+17bdc8f84f13ef8a6fdbfdf959e1a2fe37431932d53b298ea43568bbbe75aa16  PHASE1_MERGE_INSTRUCTIONS.md  (2841 bytes)
